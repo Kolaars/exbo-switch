@@ -1,0 +1,1712 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { PALETTE as P } from '../src/shared/palette'
+import type { Config, ProfileView, SteamAccount } from '../src/shared/types'
+
+const m = vi.hoisted(() => {
+  const pending = (): Promise<never> => new Promise<never>(() => undefined)
+  const steam = {
+    available: vi.fn(() => false),
+    readAccounts: vi.fn(async (): Promise<any[]> => []),
+    sortedAccounts: vi.fn((accounts: any[]) => [...accounts]),
+    accountById: vi.fn((id: string, accounts: any[]) =>
+      accounts.find((account) => account.steamid === id)
+    ),
+    activeAccount: vi.fn(async (): Promise<any> => null),
+    steamAccountLabel: vi.fn((account: any) => account.account_name),
+    steamAccountDisplayName: vi.fn((account: any) => account.persona_name || account.account_name),
+    steamAccountInitials: vi.fn(() => 'ST'),
+    isRunning: vi.fn(() => false),
+    runningAppId: vi.fn(() => 0),
+    switchAccount: vi.fn(async () => undefined),
+    prepareLogin: vi.fn(async () => undefined),
+    openSteam: vi.fn(async () => undefined)
+  }
+  const api = {
+    ctor: vi.fn(),
+    authenticate: vi.fn(),
+    silentAuth: vi.fn(),
+    passwordLogin: vi.fn(),
+    joinGame: vi.fn(),
+    getServer: vi.fn()
+  }
+  return {
+    pending,
+    steam,
+    api,
+    fetchEmission: vi.fn(),
+    fetchStorm: vi.fn(),
+    toast: vi.fn(),
+    detectGame: vi.fn(),
+    buildLaunchArgs: vi.fn(),
+    launchGame: vi.fn(),
+    findGamePids: vi.fn(),
+    killGameProcesses: vi.fn(),
+    monitorClientLog: vi.fn(),
+    bootstrapSha1: vi.fn(),
+    ensureHwid: vi.fn(),
+    computeHwid: vi.fn(),
+    readCurrentExboAccount: vi.fn()
+  }
+})
+
+vi.mock('../src/main/api', () => {
+  class ExboApi {
+    static isOk(result: any): boolean {
+      return Boolean(result) && result.type === 'OK'
+    }
+    constructor(...args: any[]) {
+      m.api.ctor(...args)
+    }
+    authenticate(...args: any[]): any {
+      return m.api.authenticate(...args)
+    }
+    silentAuth(...args: any[]): any {
+      return m.api.silentAuth(...args)
+    }
+    passwordLogin(...args: any[]): any {
+      return m.api.passwordLogin(...args)
+    }
+    joinGame(...args: any[]): any {
+      return m.api.joinGame(...args)
+    }
+    getServer(...args: any[]): any {
+      return m.api.getServer(...args)
+    }
+  }
+  return { ExboApi }
+})
+
+vi.mock('../src/main/emission', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/emission')>()
+  return { ...actual, fetchEmission: (...args: any[]) => m.fetchEmission(...args) }
+})
+
+vi.mock('../src/main/storm', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/storm')>()
+  return { ...actual, fetchStorm: (...args: any[]) => m.fetchStorm(...args) }
+})
+
+vi.mock('../src/main/notify', () => ({
+  toast: (...args: any[]) => m.toast(...args)
+}))
+
+vi.mock('../src/main/game', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/game')>()
+  return {
+    ...actual,
+    detectGame: (...args: any[]) => m.detectGame(...args),
+    buildLaunchArgs: (...args: any[]) => m.buildLaunchArgs(...args),
+    launchGame: (...args: any[]) => m.launchGame(...args),
+    findGamePids: (...args: any[]) => m.findGamePids(...args),
+    killGameProcesses: (...args: any[]) => m.killGameProcesses(...args),
+    monitorClientLog: (...args: any[]) => m.monitorClientLog(...args),
+    bootstrapSha1: (...args: any[]) => m.bootstrapSha1(...args)
+  }
+})
+
+vi.mock('../src/main/hwid', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/hwid')>()
+  return {
+    ...actual,
+    computeHwid: (...args: any[]) => m.computeHwid(...args),
+    ensureHwid: (...args: any[]) => m.ensureHwid(...args)
+  }
+})
+
+vi.mock('../src/main/steam', () => m.steam)
+
+vi.mock('../src/main/store', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/store')>()
+  return {
+    ...actual,
+    readCurrentExboAccount: (...args: any[]) => m.readCurrentExboAccount(...args)
+  }
+})
+
+import { AppController } from '../src/main/controller'
+import { ApiError, GameError } from '../src/main/errors'
+import { parsePayload } from '../src/main/emission'
+import { parseStatus } from '../src/main/storm'
+import { ProfileStore, newProfile } from '../src/main/store'
+import {
+  VALID_HWID,
+  makeConfig,
+  makeFakeGame,
+  makeProfile,
+  makeTempDir,
+  removeDir,
+  writeFile
+} from './helpers'
+
+const dirs: string[] = []
+let savedHome: string | undefined
+let savedToken: string | undefined
+
+let home = ''
+let controller: AppController | null = null
+let dialogs: {
+  confirm: ReturnType<typeof vi.fn>
+  info: ReturnType<typeof vi.fn>
+  error: ReturnType<typeof vi.fn>
+}
+let snapshots: any[] = []
+
+function resetGroup(group: Record<string, any>): void {
+  for (const fn of Object.values(group)) {
+    if (fn && typeof fn.mockReset === 'function') fn.mockReset()
+  }
+}
+
+function resetMocks(): void {
+  resetGroup(m.api)
+  resetGroup(m.steam)
+  m.fetchEmission.mockReset()
+  m.fetchStorm.mockReset()
+  m.toast.mockReset()
+  m.detectGame.mockReset()
+  m.buildLaunchArgs.mockReset()
+  m.launchGame.mockReset()
+  m.findGamePids.mockReset()
+  m.killGameProcesses.mockReset()
+  m.monitorClientLog.mockReset()
+  m.bootstrapSha1.mockReset()
+  m.ensureHwid.mockReset()
+  m.computeHwid.mockReset()
+  m.readCurrentExboAccount.mockReset()
+
+  m.api.authenticate.mockResolvedValue({
+    type: 'OK',
+    session: 'fresh-session',
+    displayLogin: 'Alpha',
+    mailAbbreviation: 'a***@example.test',
+    licenseAccepted: true,
+    token: 'test-token'
+  })
+  m.api.silentAuth.mockResolvedValue({
+    type: 'OK',
+    session: 'silent-session',
+    displayLogin: 'Alpha',
+    mailAbbreviation: 'a***@example.test',
+    licenseAccepted: true
+  })
+  m.api.passwordLogin.mockResolvedValue({
+    type: 'OK',
+    session: 'password-session',
+    displayLogin: 'Alpha'
+  })
+  m.api.joinGame.mockResolvedValue('game-session')
+  m.api.getServer.mockResolvedValue({
+    runCommand: '<java>/java/bin/stalzone.exe -Xmx<mem>m exbo.stalcraft.engine.clientcore.Main'
+  })
+  m.fetchEmission.mockImplementation(m.pending)
+  m.fetchStorm.mockImplementation(m.pending)
+  m.toast.mockResolvedValue(true)
+  m.detectGame.mockReturnValue(null)
+  m.buildLaunchArgs.mockReturnValue(['C:\\Game\\stalzonew.exe', '--session', 'game-session'])
+  m.launchGame.mockReturnValue({ pid: 4242, child: { unref: () => undefined } })
+  m.findGamePids.mockReturnValue([])
+  m.killGameProcesses.mockResolvedValue([])
+  m.monitorClientLog.mockImplementation(m.pending)
+  m.bootstrapSha1.mockReturnValue('deadbeef')
+  m.ensureHwid.mockReturnValue(VALID_HWID)
+  m.computeHwid.mockReturnValue('b'.repeat(80))
+  m.readCurrentExboAccount.mockImplementation(() => {
+    throw new Error('Аккаунт EXBO не найден')
+  })
+
+  m.steam.available.mockReturnValue(false)
+  m.steam.readAccounts.mockResolvedValue([])
+  m.steam.sortedAccounts.mockImplementation((accounts: any[]) => [...accounts])
+  m.steam.accountById.mockImplementation((id: string, accounts: any[]) =>
+    accounts.find((account) => account.steamid === id)
+  )
+  m.steam.activeAccount.mockResolvedValue(null)
+  m.steam.steamAccountLabel.mockImplementation((account: any) =>
+    account.persona_name &&
+    account.persona_name.toLowerCase() !== account.account_name.toLowerCase()
+      ? `${account.persona_name} (${account.account_name})`
+      : account.account_name
+  )
+  m.steam.steamAccountDisplayName.mockImplementation(
+    (account: any) => account.persona_name || account.account_name
+  )
+  m.steam.steamAccountInitials.mockReturnValue('ST')
+  m.steam.isRunning.mockReturnValue(false)
+  m.steam.runningAppId.mockReturnValue(0)
+  m.steam.switchAccount.mockResolvedValue(undefined)
+  m.steam.prepareLogin.mockResolvedValue(undefined)
+  m.steam.openSteam.mockResolvedValue(undefined)
+}
+
+function writeConfig(overrides: Partial<Config> = {}): void {
+  writeFile(path.join(home, 'config.json'), JSON.stringify(makeConfig(home, overrides)))
+}
+
+function seedProfiles(profiles: ReturnType<typeof makeProfile>[]): void {
+  const store = new ProfileStore()
+  for (const profile of profiles) store.upsert(profile)
+}
+
+function startController(dialogOverrides: Partial<typeof dialogs> = {}): AppController {
+  dialogs = {
+    confirm: vi.fn(async () => true),
+    info: vi.fn(async () => undefined),
+    error: vi.fn(async () => undefined),
+    ...dialogOverrides
+  }
+  const ctrl = new AppController(dialogs as any)
+  snapshots = []
+  ctrl.setOnChange((snapshot) => snapshots.push(snapshot))
+  ctrl.start()
+  controller = ctrl
+  return ctrl
+}
+
+function steamAccount(overrides: Partial<SteamAccount> = {}): SteamAccount {
+  return {
+    steamid: '76561198000000001',
+    account_name: 'demo_steam',
+    persona_name: 'Demo Persona',
+    auto_login: false,
+    most_recent: true,
+    timestamp: 1700000000,
+    remember_password: true,
+    ...overrides
+  }
+}
+
+beforeEach(() => {
+  savedHome = process.env.EXBOSWITCH_HOME
+  savedToken = process.env.STALZONE_TOKEN
+  delete process.env.STALZONE_TOKEN
+  home = makeTempDir('exboswitch-controller-')
+  dirs.push(home)
+  process.env.EXBOSWITCH_HOME = home
+  resetMocks()
+})
+
+afterEach(() => {
+  try {
+    controller?.dispose()
+  } catch {
+    // ignore
+  }
+  controller = null
+  if (savedHome === undefined) delete process.env.EXBOSWITCH_HOME
+  else process.env.EXBOSWITCH_HOME = savedHome
+  if (savedToken === undefined) delete process.env.STALZONE_TOKEN
+  else process.env.STALZONE_TOKEN = savedToken
+  for (const dir of dirs.splice(0)) removeDir(dir)
+})
+
+// ---------------------------------------------------------------------------
+// Startup / snapshot
+// ---------------------------------------------------------------------------
+describe('AppController startup', () => {
+  it('initializes stores, logs readiness and builds the empty snapshot', () => {
+    writeConfig()
+    const ctrl = startController()
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.profiles).toEqual([])
+    expect(snapshot.install).toBeNull()
+    expect(snapshot.selectedLogin).toBe('')
+    expect(snapshot.chips.game).toMatchObject({ text: '●  Игра не найдена', color: P.RED, ok: false })
+    expect(snapshot.chips.hwid).toMatchObject({ text: '●  HWID готов', color: P.GREEN, ok: true })
+    expect(snapshot.chips.steam).toMatchObject({
+      text: '●  Steam не найден',
+      color: P.MUTED_DARK,
+      ok: false
+    })
+    const messages = snapshot.logs.map((entry: any) => entry.message)
+    expect(messages[0]).toMatch(/^EXBO Switch .* готов к работе\.$/)
+    expect(messages).toContain('Папка игры не найдена. Откройте «Настройки» и укажите папку STALZONE.')
+    const logFile = path.join(home, 'launcher.log')
+    expect(fs.existsSync(logFile)).toBe(true)
+    expect(fs.readFileSync(logFile, 'utf8')).toContain('EXBO Switch')
+    expect(snapshots.length).toBeGreaterThan(0)
+  })
+
+  it('marks the first run as done even without a registry account', () => {
+    writeConfig({ first_run_done: false })
+    startController()
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(saved.first_run_done).toBe(true)
+    expect(m.readCurrentExboAccount).toHaveBeenCalledTimes(1)
+  })
+
+  it('auto-imports the registry account on the first run', async () => {
+    writeConfig({ first_run_done: false })
+    m.readCurrentExboAccount.mockReturnValue({ login: 'registryUser', session: 'reg-session' })
+    m.api.silentAuth.mockResolvedValue({
+      type: 'OK',
+      session: 'fresh-registry-session',
+      displayLogin: 'Registry User',
+      mailAbbreviation: 'r***@example.test',
+      licenseAccepted: false
+    })
+    const ctrl = startController()
+    await vi.waitFor(() => expect(ctrl.getSnapshot().profiles).toHaveLength(1))
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.profiles[0]).toMatchObject({
+      login: 'registryUser',
+      display_login: 'Registry User',
+      name: 'Registry User',
+      initials: 'RU',
+      email_hint: 'r***@example.test',
+      license_accepted: false,
+      selected: true
+    })
+    expect(snapshot.selectedLogin).toBe('registryUser')
+    expect(snapshot.config.last_profile).toBe('registryUser')
+    expect(snapshot.statusText).toBe('')
+    const messages = snapshot.logs.map((entry: any) => entry.message)
+    expect(messages).toContain('Найден аккаунт registryUser; импортирую…')
+    expect(messages).toContain('Импортирован Registry User.')
+    expect(m.api.silentAuth).toHaveBeenCalledWith('registryUser', 'reg-session')
+    // Persisted encrypted profile store.
+    expect(new ProfileStore().get('registryUser')?.session).toBe('fresh-registry-session')
+  })
+
+  it('keeps an unverified registry session during first-run import failure', async () => {
+    writeConfig({ first_run_done: false })
+    m.readCurrentExboAccount.mockReturnValue({ login: 'registryUser', session: 'reg-session' })
+    m.api.silentAuth.mockResolvedValue({ type: 'WRONG_CREDENTIALS' })
+    const ctrl = startController()
+    await vi.waitFor(() => expect(ctrl.getSnapshot().profiles).toHaveLength(1))
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.profiles[0]).toMatchObject({
+      login: 'registryUser',
+      session_present: true,
+      status: { text: 'Нужен вход', color: P.RED },
+      last_error: 'Неверный логин или пароль.',
+      selected: true
+    })
+    expect(snapshot.profiles[0].hint).toContain('Нажмите «Обновить сессию»')
+    expect(snapshot.statusText).not.toContain('готов')
+    expect(snapshot.logs.some((l: any) => l.message.includes('но сессию нужно обновить'))).toBe(true)
+    expect(new ProfileStore().get('registryUser')?.session).toBe('reg-session')
+  })
+
+  it('recovers from a corrupt profiles.dat and exposes storeError', () => {
+    writeConfig()
+    writeFile(path.join(home, 'profiles.dat'), 'not-dpapi-bytes')
+    const ctrl = startController()
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.storeError).not.toBe('')
+    expect(snapshot.profiles).toEqual([])
+    expect(
+      snapshot.logs.some((entry: any) =>
+        entry.message.includes('Создан новый пустой список аккаунтов.')
+      )
+    ).toBe(true)
+    // The unreadable file was moved aside by ProfileStore.
+    expect(fs.existsSync(path.join(home, 'profiles.dat.bad'))).toBe(true)
+  })
+
+  it('builds profile views with meta, hint, selection and install info', () => {
+    const gameRoot = makeFakeGame(path.join(home, 'game'))
+    writeConfig({ game_root: gameRoot })
+    m.detectGame.mockReturnValue({ root: gameRoot, isValid: () => true })
+    seedProfiles([
+      makeProfile('alpha', {
+        display_login: 'Alpha',
+        email_hint: 'a***@example.test',
+        remember_password: true,
+        password: 'pw',
+        steam_id: '76561198000000001',
+        steam_account: 'demo_steam',
+        steam_persona: 'Demo Persona',
+        license_accepted: true,
+        last_used: '2026-12-26T10:00:00+00:00'
+      }),
+      makeProfile('beta', { display_login: 'Beta' })
+    ])
+    const ctrl = startController()
+    let snapshot = ctrl.getSnapshot()
+    expect(snapshot.install).toEqual({ root: gameRoot })
+    expect(snapshot.selectedLogin).toBe('alpha')
+    expect(snapshot.chips.game).toMatchObject({ text: '●  Игра готова', color: P.GREEN, ok: true })
+    const alpha = snapshot.profiles.find((p: ProfileView) => p.login === 'alpha') as ProfileView
+    expect(alpha).toMatchObject({
+      name: 'Alpha',
+      initials: 'AL',
+      selected: true,
+      has_password: true,
+      session_present: true,
+      status: { text: 'Сессия сохранена', color: P.MUTED },
+      hintColor: P.MUTED_DARK
+    })
+    expect(alpha.hint).toContain('Сессия ещё не проверялась')
+    expect(alpha.meta).toEqual([
+      'Почта: a***@example.test',
+      'Лицензия принята',
+      'Последний вход: 2026-12-26 10:00',
+      'Steam: Demo Persona',
+      'Пароль сохранён (DPAPI)'
+    ])
+
+    ctrl.selectProfile('BETA')
+    snapshot = ctrl.getSnapshot()
+    expect(snapshot.selectedLogin).toBe('BETA')
+    expect(snapshot.profiles.find((p: ProfileView) => p.login === 'beta')?.selected).toBe(true)
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).last_profile).toBe(
+      'BETA'
+    )
+
+    // Unknown selection falls back to the first profile on the next snapshot.
+    ctrl.selectProfile('ghost')
+    expect(ctrl.getSnapshot().selectedLogin).toBe('alpha')
+  })
+
+  it('presents status hints for checking and failed sessions', () => {
+    writeConfig()
+    seedProfiles([makeProfile('alpha')])
+    m.api.authenticate.mockReturnValue(m.pending())
+    const ctrl = startController()
+    void ctrl.refreshProfile('alpha')
+    let alpha = ctrl.getSnapshot().profiles[0]
+    expect(alpha.status.text).toBe('Проверка…')
+    expect(alpha.checking).toBe(true)
+    expect(alpha.hint).toContain('Проверяю сохранённую сессию')
+  })
+
+  it('disposes timers and saves the config idempotently', () => {
+    writeConfig()
+    const ctrl = startController()
+    ctrl.dispose()
+    ctrl.dispose()
+    expect(controller).toBe(ctrl)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Session refresh
+// ---------------------------------------------------------------------------
+describe('AppController.refreshProfile', () => {
+  it('updates the stored session and profile fields on success', async () => {
+    writeConfig()
+    seedProfiles([
+      makeProfile('alpha', {
+        session: 'old-session',
+        display_login: 'Old',
+        email_hint: 'old***@x',
+        remember_password: true,
+        password: 'secret-password'
+      })
+    ])
+    m.api.authenticate.mockResolvedValue({
+      type: 'OK',
+      session: 'new-session',
+      displayLogin: 'New Alpha',
+      mailAbbreviation: 'new***@x',
+      licenseAccepted: false
+    })
+    const ctrl = startController()
+    await ctrl.refreshProfile('ALPHA')
+    const profile = new ProfileStore().get('alpha')
+    expect(profile).toMatchObject({
+      login: 'alpha',
+      session: 'new-session',
+      display_login: 'New Alpha',
+      email_hint: 'new***@x',
+      license_accepted: false
+    })
+    expect(m.api.authenticate).toHaveBeenCalledWith('alpha', 'old-session', 'secret-password')
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.profiles[0]).toMatchObject({
+      status: { text: 'Сессия OK', color: P.GREEN },
+      hintColor: P.MUTED_DARK
+    })
+    expect(snapshot.profiles[0].hint).toBe('Всё готово. Нажмите «Играть».')
+    expect(snapshot.statusText).toBe('Сессия обновлена')
+    expect(snapshot.statusColor).toBe(P.GREEN)
+    expect(snapshot.logs.some((l: any) => l.message === 'Сессия обновлена: New Alpha.')).toBe(true)
+  })
+
+  it('passes an empty password when remember_password is off', async () => {
+    writeConfig()
+    seedProfiles([makeProfile('alpha', { password: 'stale-password', remember_password: false })])
+    const ctrl = startController()
+    await ctrl.refreshProfile('alpha')
+    expect(m.api.authenticate).toHaveBeenCalledWith('alpha', 'alpha-session', '')
+  })
+
+  it('marks the session as needing login on an auth failure', async () => {
+    writeConfig()
+    seedProfiles([makeProfile('alpha')])
+    m.api.authenticate.mockResolvedValue({ type: 'WRONG_CREDENTIALS' })
+    const ctrl = startController()
+    await ctrl.refreshProfile('alpha')
+    // The stored session is not erased on a failed refresh.
+    expect(new ProfileStore().get('alpha')?.session).toBe('alpha-session')
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.profiles[0]).toMatchObject({
+      status: { text: 'Нужен вход', color: P.RED },
+      last_error: 'Неверный логин или пароль.',
+      hintColor: P.YELLOW
+    })
+    expect(snapshot.profiles[0].hint).toContain('Неверный логин или пароль.')
+    expect(snapshot.statusText).toBe('Не удалось обновить сессию')
+    expect(snapshot.statusColor).toBe(P.RED)
+    expect(snapshot.logs.some((l: any) => l.level === 'error' && l.message.includes('alpha'))).toBe(
+      true
+    )
+  })
+
+  it('deduplicates concurrent refreshes for the same login', async () => {
+    writeConfig()
+    seedProfiles([makeProfile('alpha')])
+    let resolve!: (value: any) => void
+    m.api.authenticate.mockReturnValue(
+      new Promise((r) => {
+        resolve = r
+      })
+    )
+    const ctrl = startController()
+    const first = ctrl.refreshProfile('alpha')
+    const second = ctrl.refreshProfile('ALPHA')
+    expect(m.api.authenticate).toHaveBeenCalledTimes(1)
+    resolve({ type: 'OK', session: 'dedup-session', displayLogin: 'Alpha' })
+    await Promise.all([first, second])
+    expect(m.api.authenticate).toHaveBeenCalledTimes(1)
+    expect(new ProfileStore().get('alpha')?.session).toBe('dedup-session')
+  })
+
+  it('respects the temporary server-side BANNED cooldown', async () => {
+    writeConfig()
+    seedProfiles([makeProfile('alpha')])
+    m.api.authenticate.mockResolvedValue({ type: 'BANNED', timeLeft: 120 })
+    const ctrl = startController()
+    await ctrl.refreshProfile('alpha')
+    expect(m.api.authenticate).toHaveBeenCalledTimes(1)
+    let snapshot = ctrl.getSnapshot()
+    expect(snapshot.profiles[0].last_error).toContain('временно ограничил вход')
+    expect(snapshot.profiles[0].last_error).toContain('через 2:00.')
+
+    await ctrl.refreshProfile('alpha')
+    expect(m.api.authenticate).toHaveBeenCalledTimes(1)
+    snapshot = ctrl.getSnapshot()
+    expect(snapshot.logs.some((l: any) => l.message.includes('Вход для alpha на паузе'))).toBe(true)
+  })
+
+  it('rejects unknown logins and reports selection errors through refreshSelected', async () => {
+    writeConfig()
+    seedProfiles([makeProfile('alpha')])
+    const ctrl = startController()
+    await expect(ctrl.refreshProfile('nobody')).rejects.toThrow('Сначала выберите аккаунт')
+
+    // Removing the selected profile clears the selection.
+    await ctrl.removeProfile('alpha')
+    await ctrl.refreshSelected()
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.statusText).toBe('Сначала выберите аккаунт')
+    expect(snapshot.statusColor).toBe(P.RED)
+    expect(snapshot.logs.some((l: any) => l.message === 'Ошибка: Сначала выберите аккаунт')).toBe(
+      true
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Account add / edit / import / remove
+// ---------------------------------------------------------------------------
+describe('AppController account management', () => {
+  it('validates addAccountWithPassword input and stores the password only when remembered', async () => {
+    writeConfig()
+    const ctrl = startController()
+    await expect(
+      ctrl.addAccountWithPassword({ login: '  ', password: 'pw', remember: false } as any)
+    ).rejects.toThrow('Введите логин и пароль.')
+    await expect(
+      ctrl.addAccountWithPassword({ login: 'bob', password: '', remember: false } as any)
+    ).rejects.toThrow('Введите логин и пароль.')
+
+    m.api.passwordLogin.mockResolvedValue({
+      type: 'OK',
+      session: 'bob-session',
+      displayLogin: 'Bobby',
+      mailAbbreviation: 'b***@x',
+      licenseAccepted: true
+    })
+    await ctrl.addAccountWithPassword({
+      login: ' bob ',
+      password: 'pw',
+      remember: true,
+      steamId: ''
+    } as any)
+    expect(m.api.passwordLogin).toHaveBeenCalledWith('bob', 'pw')
+    const saved = new ProfileStore().get('bob')
+    expect(saved).toMatchObject({
+      login: 'bob',
+      session: 'bob-session',
+      display_login: 'Bobby',
+      password: 'pw',
+      remember_password: true,
+      email_hint: 'b***@x',
+      license_accepted: true
+    })
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.profiles).toHaveLength(1)
+    expect(snapshot.selectedLogin).toBe('bob')
+    expect(snapshot.logs.some((l: any) => l.message === 'Добавлен Bobby (bob).')).toBe(true)
+  })
+
+  it('binds a Steam account on add when Steam is available', async () => {
+    writeConfig()
+    const account = steamAccount()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    const ctrl = startController()
+    await ctrl.addAccountWithPassword({
+      login: 'bob',
+      password: 'pw',
+      remember: false,
+      steamId: account.steamid
+    } as any)
+    expect(new ProfileStore().get('bob')).toMatchObject({
+      steam_id: account.steamid,
+      steam_account: 'demo_steam',
+      steam_persona: 'Demo Persona',
+      password: '',
+      remember_password: false
+    })
+  })
+
+  it('rejects password logins that return no session', async () => {
+    writeConfig()
+    m.api.passwordLogin.mockResolvedValue({ type: 'OK', displayLogin: 'Bobby' })
+    const ctrl = startController()
+    await expect(
+      ctrl.addAccountWithPassword({ login: 'bob', password: 'pw', remember: false } as any)
+    ).rejects.toThrow(ApiError)
+    expect(new ProfileStore().get('bob')).toBeUndefined()
+  })
+
+  it('adds accounts with a session and validates empty input', async () => {
+    writeConfig()
+    const ctrl = startController()
+    await expect(
+      ctrl.addAccountWithSession({ login: 'bob', session: '  ' } as any)
+    ).rejects.toThrow('Введите логин и сессию.')
+    await ctrl.addAccountWithSession({ login: ' bob ', session: ' sess ' } as any)
+    expect(m.api.silentAuth).toHaveBeenCalledWith('bob', 'sess')
+    expect(new ProfileStore().get('bob')).toMatchObject({
+      session: 'silent-session',
+      display_login: 'Alpha',
+      remember_password: false
+    })
+  })
+
+  it('imports the current EXBO account and reports registry errors', async () => {
+    writeConfig()
+    const ctrl = startController()
+    await ctrl.importCurrentAccount()
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Не найден аккаунт, под которым выполнен вход.')
+    )
+    expect(new ProfileStore().all()).toEqual([])
+
+    m.readCurrentExboAccount.mockReturnValue({ login: 'reg', session: 'reg-session' })
+    m.api.silentAuth.mockResolvedValue({
+      type: 'OK',
+      session: 'checked',
+      displayLogin: 'Reg User'
+    })
+    await ctrl.importCurrentAccount()
+    expect(new ProfileStore().get('reg')).toMatchObject({ session: 'checked', display_login: 'Reg User' })
+    expect(ctrl.getSnapshot().statusText).toBe('Аккаунт импортирован')
+    expect(ctrl.getSnapshot().logs.some((l: any) => l.message === 'Импортирован Reg User.')).toBe(
+      true
+    )
+  })
+
+  it('reports import verification failures without saving a profile', async () => {
+    writeConfig()
+    m.readCurrentExboAccount.mockReturnValue({ login: 'reg', session: 'reg-session' })
+    m.api.silentAuth.mockResolvedValue({ type: 'WRONG_CREDENTIALS' })
+    const ctrl = startController()
+    await ctrl.importCurrentAccount()
+    expect(new ProfileStore().get('reg')).toBeUndefined()
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.statusText).toBe('Не удалось импортировать')
+    expect(snapshot.statusColor).toBe(P.RED)
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Не удалось проверить аккаунт из официального лаунчера.')
+    )
+  })
+
+  it('edits password and Steam binding rules', async () => {
+    const account = steamAccount()
+    writeConfig()
+    seedProfiles([
+      makeProfile('alpha', {
+        password: 'old-pw',
+        remember_password: true,
+        steam_id: 'old-steam-id',
+        steam_account: 'old_account',
+        steam_persona: 'Old Persona'
+      })
+    ])
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    const ctrl = startController()
+
+    await expect(ctrl.editProfile({ login: 'ghost' } as any)).rejects.toThrow('Аккаунт не найден.')
+
+    // New password turns remember on.
+    await ctrl.editProfile({ login: 'alpha', password: 'new-pw', remember: false } as any)
+    expect(new ProfileStore().get('alpha')).toMatchObject({
+      password: 'new-pw',
+      remember_password: true
+    })
+
+    // Empty password + remember off clears the stored password.
+    await ctrl.editProfile({ login: 'alpha', password: '', remember: false } as any)
+    expect(new ProfileStore().get('alpha')).toMatchObject({
+      password: '',
+      remember_password: false
+    })
+
+    // Remember on without any stored password is rejected.
+    await expect(
+      ctrl.editProfile({ login: 'alpha', password: '', remember: true } as any)
+    ).rejects.toThrow('Введите пароль, чтобы включить «Запомнить пароль».')
+
+    // Changing the Steam binding resolves the account details.
+    await ctrl.editProfile({
+      login: 'alpha',
+      password: '',
+      remember: false,
+      steamId: account.steamid
+    } as any)
+    expect(new ProfileStore().get('alpha')).toMatchObject({
+      steam_id: account.steamid,
+      steam_account: 'demo_steam',
+      steam_persona: 'Demo Persona'
+    })
+
+    // Same id keeps the existing binding; empty id clears it.
+    await ctrl.editProfile({
+      login: 'alpha',
+      password: '',
+      remember: false,
+      steamId: account.steamid
+    } as any)
+    expect(new ProfileStore().get('alpha')?.steam_id).toBe(account.steamid)
+    await ctrl.editProfile({ login: 'alpha', password: '', remember: false } as any)
+    expect(new ProfileStore().get('alpha')).toMatchObject({
+      steam_id: '',
+      steam_account: '',
+      steam_persona: ''
+    })
+    expect(
+      ctrl
+        .getSnapshot()
+        .logs.some((l: any) => l.message === 'Настройки аккаунта сохранены.')
+    ).toBe(true)
+  })
+
+  it('shows current EXBO account info or an error', () => {
+    writeConfig()
+    seedProfiles([makeProfile('testuser')])
+    const ctrl = startController()
+    expect(ctrl.getCurrentExboInfo()).toEqual({
+      ok: false,
+      error: 'Аккаунт EXBO не найден'
+    })
+    m.readCurrentExboAccount.mockReturnValue({
+      login: 'testuser',
+      session: '1234567890abcdefghij'
+    })
+    expect(ctrl.getCurrentExboInfo()).toEqual({
+      ok: true,
+      login: 'testuser',
+      sessionShort: '12345678…efghij',
+      exists: true
+    })
+  })
+
+  it('removes a profile only after confirmation', async () => {
+    writeConfig()
+    seedProfiles([makeProfile('alpha'), makeProfile('beta')])
+    const declined = startController({ confirm: vi.fn(async () => false) })
+    expect(await declined.removeProfile('nobody')).toBe(false)
+    expect(await declined.removeProfile('alpha')).toBe(false)
+    expect(dialogs.confirm).toHaveBeenCalledWith(
+      'EXBO Switch',
+      'Удалить alpha из ExboSwitch?\n\nСам аккаунт EXBO не удаляется.'
+    )
+    expect(new ProfileStore().get('alpha')).toBeDefined()
+
+    declined.dispose()
+    writeConfig()
+    seedProfiles([makeProfile('alpha'), makeProfile('beta')])
+    const confirmed = startController({ confirm: vi.fn(async () => true) })
+    expect(await confirmed.removeProfile('alpha')).toBe(true)
+    expect(new ProfileStore().get('alpha')).toBeUndefined()
+    const snapshot = confirmed.getSnapshot()
+    expect(snapshot.selectedLogin).toBe('beta')
+    expect(snapshot.logs.some((l: any) => l.message === 'Удалён alpha.' && l.level === 'warn')).toBe(
+      true
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Play / stop
+// ---------------------------------------------------------------------------
+describe('AppController play flow', () => {
+  const gameRoot = (): string => makeFakeGame(path.join(home, 'game'))
+
+  function readyToPlay(overrides: Partial<Config> = {}): string {
+    const root = gameRoot()
+    writeConfig({ game_root: root, ...overrides })
+    m.detectGame.mockReturnValue({ root, isValid: () => true })
+    return root
+  }
+
+  it('rejects unknown profiles and reports a missing game folder', async () => {
+    writeConfig()
+    seedProfiles([makeProfile('alpha')])
+    const ctrl = startController()
+    await expect(ctrl.playProfile('nobody')).rejects.toThrow('Сначала выберите аккаунт')
+    await ctrl.playProfile('alpha')
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Папка игры STALZONE не найдена.')
+    )
+    expect(m.api.authenticate).not.toHaveBeenCalled()
+  })
+
+  it('asks before closing a running client and aborts when declined', async () => {
+    readyToPlay({ confirm_before_close: true })
+    seedProfiles([makeProfile('alpha')])
+    m.findGamePids.mockReturnValue([555])
+    const confirm = vi.fn(async () => false)
+    const ctrl = startController({ confirm })
+    await ctrl.playProfile('alpha')
+    expect(confirm).toHaveBeenCalledWith(
+      'EXBO Switch',
+      'Клиент STALZONE уже запущен. Закрыть его и сменить аккаунт?'
+    )
+    expect(m.killGameProcesses).not.toHaveBeenCalled()
+    expect(m.api.authenticate).not.toHaveBeenCalled()
+  })
+
+  it('kills the running client when confirmed and continues launching', async () => {
+    const root = readyToPlay({ confirm_before_close: true })
+    seedProfiles([makeProfile('alpha')])
+    m.findGamePids.mockReturnValue([555])
+    m.killGameProcesses.mockResolvedValue([555])
+    const ctrl = startController({ confirm: vi.fn(async () => true) })
+    await ctrl.playProfile('alpha')
+    expect(m.killGameProcesses).toHaveBeenCalledWith(root)
+    expect(m.api.authenticate).toHaveBeenCalledTimes(1)
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.runningPid).toBe(4242)
+    expect(snapshot.logs.some((l: any) => l.message.includes('Закрываю запущенную игру'))).toBe(
+      true
+    )
+  })
+
+  it('keeps an already running client when multiple instances are allowed', async () => {
+    readyToPlay({ confirm_before_close: true, allow_multiple_instances: true })
+    seedProfiles([makeProfile('alpha')])
+    m.findGamePids.mockReturnValue([555])
+    const ctrl = startController()
+    await ctrl.playProfile('alpha')
+    expect(dialogs.confirm).not.toHaveBeenCalled()
+    expect(m.killGameProcesses).not.toHaveBeenCalled()
+    expect(m.api.authenticate).toHaveBeenCalledTimes(1)
+  })
+
+  it('authenticates, launches and records the running game', async () => {
+    const root = readyToPlay({ memory_mb: 4096, server_id: 'stalcraft' })
+    seedProfiles([
+      makeProfile('alpha', {
+        session: 'stored-session',
+        display_login: 'Alpha',
+        remember_password: true,
+        password: 'stored-pw'
+      })
+    ])
+    m.api.authenticate.mockResolvedValue({
+      type: 'OK',
+      session: 'refreshed-session',
+      displayLogin: 'Alpha Pro',
+      token: 'secret-token',
+      licenseAccepted: true
+    })
+    m.api.joinGame.mockResolvedValue('game-session')
+    m.api.getServer.mockResolvedValue({
+      runCommand: '<java>/java/bin/stalzone.exe -Xmx<mem>m exbo.stalcraft.engine.clientcore.Main --session <sess>'
+    })
+    m.buildLaunchArgs.mockReturnValue([
+      'C:\\Game\\stalzonew.exe',
+      '--session',
+      'game-session',
+      '-Dsession=game-session'
+    ])
+    const ctrl = startController()
+    await ctrl.playProfile('alpha')
+
+    expect(m.api.authenticate).toHaveBeenCalledWith('alpha', 'stored-session', 'stored-pw')
+    expect(m.api.joinGame).toHaveBeenCalledWith('secret-token', 'alpha')
+    expect(m.api.getServer).toHaveBeenCalledWith('secret-token', 'alpha', 'stalcraft')
+    expect(m.buildLaunchArgs).toHaveBeenCalledWith(
+      expect.stringContaining('stalzone.exe'),
+      root,
+      'alpha',
+      'game-session',
+      'Alpha Pro',
+      4096
+    )
+    expect(m.launchGame).toHaveBeenCalledWith(
+      expect.objectContaining({ root }),
+      ['C:\\Game\\stalzonew.exe', '--session', 'game-session', '-Dsession=game-session']
+    )
+
+    const stored = new ProfileStore().get('alpha')
+    expect(stored).toMatchObject({
+      session: 'refreshed-session',
+      display_login: 'Alpha Pro',
+      last_used: expect.stringMatching(/^2026-12-26T\d{2}:\d{2}:\d{2}\+00:00$/)
+    })
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).last_profile).toBe(
+      'alpha'
+    )
+
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.runningPid).toBe(4242)
+    expect(snapshot.runningLogin).toBe('alpha')
+    expect(snapshot.busy).toBe(false)
+    expect(snapshot.statusText).toBe('Запускаю Alpha Pro…')
+    expect(snapshot.statusColor).toBe(P.YELLOW)
+    expect(snapshot.profiles[0]).toMatchObject({
+      status: { text: 'Сессия OK', color: P.GREEN },
+      running: true,
+      hint: 'Игра уже запущена под этим аккаунтом.',
+      hintColor: P.GREEN
+    })
+    const messages = snapshot.logs.map((entry: any) => entry.message)
+    expect(messages).toContain('Вход выполнен: Alpha Pro.')
+    expect(messages).toContain('Запускаю STALZONE…')
+    expect(messages).toContain(
+      'Команда: C:\\Game\\stalzonew.exe --session <session-hidden> -Dsession=game-session'
+    )
+    expect(m.monitorClientLog).toHaveBeenCalledWith(
+      root,
+      expect.any(Function),
+      expect.any(AbortSignal),
+      100
+    )
+  })
+
+  it('handles auth failures without an error dialog', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha')])
+    m.api.authenticate.mockResolvedValue({ type: 'WRONG_CREDENTIALS' })
+    const ctrl = startController()
+    await ctrl.playProfile('alpha')
+    expect(dialogs.error).not.toHaveBeenCalled()
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.busy).toBe(false)
+    expect(snapshot.runningPid).toBeNull()
+    expect(snapshot.statusText).toBe('Не удалось запустить игру')
+    expect(snapshot.statusColor).toBe(P.RED)
+    expect(snapshot.profiles[0]).toMatchObject({
+      status: { text: 'Нужен вход', color: P.RED },
+      last_error: 'Неверный логин или пароль.'
+    })
+    expect(snapshot.logs.some((l: any) => l.message.includes('Не удалось запустить игру: Неверный логин или пароль.'))).toBe(true)
+    expect(m.launchGame).not.toHaveBeenCalled()
+  })
+
+  it('reports missing token and launch command failures through dialogs', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha')])
+    m.api.authenticate.mockResolvedValue({ type: 'OK', session: 's', token: '' })
+    const ctrl = startController()
+    await ctrl.playProfile('alpha')
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      'Вход выполнен, но сервер не вернул токен'
+    )
+    expect(m.api.joinGame).not.toHaveBeenCalled()
+
+    m.api.authenticate.mockResolvedValue({ type: 'OK', session: 's', token: 'tok' })
+    m.api.getServer.mockResolvedValue({ runCommand: '   ' })
+    await ctrl.playProfile('alpha')
+    expect(dialogs.error).toHaveBeenLastCalledWith(
+      'EXBO Switch',
+      'Сервер не выдал команду запуска'
+    )
+    expect(m.launchGame).not.toHaveBeenCalled()
+  })
+
+  it('shows a dialog when launchGame throws a non-auth error', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha')])
+    m.api.authenticate.mockResolvedValue({ type: 'OK', session: 's', token: 'tok' })
+    m.launchGame.mockImplementation(() => {
+      throw new GameError('Не удалось запустить игру: файл не найден')
+    })
+    const ctrl = startController()
+    await ctrl.playProfile('alpha')
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      'Ошибка запуска игры: Не удалось запустить игру: файл не найден'
+    )
+    expect(ctrl.getSnapshot().runningPid).toBeNull()
+    expect(ctrl.getSnapshot().statusText).toBe('Не удалось запустить игру')
+  })
+
+  it('switches the bound Steam account before launching and survives Steam errors', async () => {
+    readyToPlay()
+    const account = steamAccount({ steamid: '76561198000000009', account_name: 'bound' })
+    seedProfiles([
+      makeProfile('alpha', {
+        steam_id: account.steamid,
+        steam_account: 'bound',
+        steam_persona: 'Bound Persona'
+      })
+    ])
+    m.api.authenticate.mockResolvedValue({ type: 'OK', session: 's', token: 'tok' })
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    m.steam.isRunning.mockReturnValue(false)
+    m.steam.switchAccount.mockRejectedValue(new Error('Steam не закрылся'))
+    const ctrl = startController()
+    await ctrl.playProfile('alpha')
+    expect(m.steam.switchAccount).toHaveBeenCalledWith(account.steamid, expect.any(Function))
+    expect(m.launchGame).toHaveBeenCalledTimes(1)
+    const messages = ctrl.getSnapshot().logs.map((entry: any) => entry.message)
+    expect(messages.some((msg) => msg.includes('Steam: Steam не закрылся'))).toBe(true)
+    expect(messages.some((msg) => msg.includes('Запускаю без смены Steam-аккаунта.'))).toBe(true)
+  })
+
+  it('asks before switching away from a running Steam account and respects auto_switch_steam', async () => {
+    readyToPlay()
+    const bound = steamAccount({ steamid: '76561198000000009', account_name: 'bound' })
+    const other = steamAccount()
+    seedProfiles([makeProfile('alpha', { steam_id: bound.steamid })])
+    m.api.authenticate.mockResolvedValue({ type: 'OK', session: 's', token: 'tok' })
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([other, bound])
+    m.steam.isRunning.mockReturnValue(true)
+    m.steam.activeAccount.mockResolvedValue(other)
+    const confirm = vi.fn(async () => false)
+    const ctrl = startController({ confirm })
+    await ctrl.playProfile('alpha')
+    expect(confirm).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Переключить Steam на аккаунт Demo Persona (bound)?')
+    )
+    expect(m.steam.switchAccount).not.toHaveBeenCalled()
+    expect(m.launchGame).toHaveBeenCalledTimes(1)
+    expect(
+      ctrl.getSnapshot().logs.some((l: any) => l.message.includes('Смена Steam-аккаунта отменена'))
+    ).toBe(true)
+  })
+
+  it('auto_switch_steam skips the prompt when no Steam game is running', async () => {
+    readyToPlay({ auto_switch_steam: true })
+    const bound = steamAccount({ steamid: '76561198000000009', account_name: 'bound' })
+    const other = steamAccount()
+    seedProfiles([makeProfile('alpha', { steam_id: bound.steamid })])
+    m.api.authenticate.mockResolvedValue({ type: 'OK', session: 's', token: 'tok' })
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([other, bound])
+    m.steam.isRunning.mockReturnValue(true)
+    m.steam.activeAccount.mockResolvedValue(other)
+    m.steam.runningAppId.mockReturnValue(0)
+    m.steam.switchAccount.mockResolvedValue(undefined)
+    const confirm = vi.fn(async () => false)
+    const ctrl = startController({ confirm })
+    await ctrl.playProfile('alpha')
+    expect(confirm).not.toHaveBeenCalled()
+    expect(m.steam.switchAccount).toHaveBeenCalledWith(bound.steamid, expect.any(Function))
+    expect(m.launchGame).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops the game, aborts monitoring and logs the result', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha')])
+    const ctrl = startController()
+    m.killGameProcesses.mockResolvedValue([101, 202])
+    await ctrl.stopGame()
+    expect(m.killGameProcesses).toHaveBeenCalledWith(path.join(home, 'game'))
+    let snapshot = ctrl.getSnapshot()
+    expect(snapshot.logs.some((l: any) => l.message === 'Остановлены процессы игры: 101, 202.')).toBe(
+      true
+    )
+    expect(snapshot.statusText).toBe('Игра остановлена')
+    expect(snapshot.statusColor).toBe(P.MUTED)
+    expect(snapshot.runningPid).toBeNull()
+
+    m.killGameProcesses.mockResolvedValue([])
+    await ctrl.stopGame()
+    snapshot = ctrl.getSnapshot()
+    expect(snapshot.logs.some((l: any) => l.message === 'Запущенный процесс STALZONE не найден.')).toBe(
+      true
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Settings / HWID
+// ---------------------------------------------------------------------------
+describe('AppController settings and HWID', () => {
+  it('rejects a game_root that is not a STALZONE install', async () => {
+    writeConfig()
+    const ctrl = startController()
+    const before = ctrl.getSnapshot().config
+    await expect(
+      ctrl.saveSettings({
+        ...before,
+        game_root: path.join(home, 'empty-folder')
+      } as any)
+    ).rejects.toThrow('Эта папка не похожа на установку STALZONE')
+    expect(ctrl.getSnapshot().config.game_root).toBe(path.join(home, 'game'))
+  })
+
+  it('normalizes, persists and applies settings', async () => {
+    writeConfig()
+    const gameRoot = makeFakeGame(path.join(home, 'custom-game'))
+    m.detectGame.mockImplementation((cfg: any) =>
+      cfg.game_root === gameRoot ? { root: gameRoot, isValid: () => true } : null
+    )
+    const ctrl = startController()
+    await ctrl.saveSettings({
+      game_root: ` ${gameRoot} `,
+      launcher_root: 'E:\\Games\\EXBO',
+      endpoint: 'https://launcher.stalcraftx.ru',
+      memory_mb: 4100,
+      auto_refresh_on_start: true,
+      allow_multiple_instances: true,
+      confirm_before_close: true,
+      auto_switch_steam: true,
+      stalzone_token: '  token-123  ',
+      emission_region: ' EU ',
+      emission_enabled: true,
+      emission_notify: true,
+      storm_region: 'mars',
+      storm_enabled: true,
+      storm_notify: false
+    } as any)
+
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(saved).toMatchObject({
+      game_root: gameRoot,
+      launcher_root: 'E:\\Games\\EXBO',
+      endpoint: 'https://launcher.stalcraftx.ru',
+      memory_mb: 4096,
+      auto_refresh_on_start: true,
+      allow_multiple_instances: true,
+      confirm_before_close: true,
+      auto_switch_steam: true,
+      stalzone_token: 'token-123',
+      emission_region: 'eu',
+      emission_enabled: true,
+      emission_notify: true,
+      storm_region: 'ru',
+      storm_enabled: true,
+      storm_notify: false
+    })
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.config.memory_mb).toBe(4096)
+    expect(snapshot.chips.game).toMatchObject({ text: '●  Игра готова', color: P.GREEN })
+    expect(snapshot.endpointLabel).toBe('launcher.stalcraftx.ru')
+    expect(snapshot.logs.some((l: any) => l.message === 'Настройки сохранены.')).toBe(true)
+    // First poll after enabling picks up the new STALZONE token/region.
+    await vi.waitFor(() =>
+      expect(m.fetchEmission).toHaveBeenCalledWith('token-123', 'eu')
+    )
+    expect(m.fetchStorm).toHaveBeenCalledWith('ru')
+  })
+
+  it('recomputes and persists the HWID', async () => {
+    writeConfig({ hwid: '' })
+    const ctrl = startController()
+    expect(ctrl.getSnapshot().chips.hwid).toMatchObject({ text: '●  HWID не готов', color: P.YELLOW })
+    const value = 'c'.repeat(80)
+    m.computeHwid.mockReturnValue(value)
+    const result = await ctrl.recomputeHwid()
+    expect(result).toEqual({ value })
+    expect(ctrl.getSnapshot().config.hwid).toBe(value)
+    expect(ctrl.getSnapshot().chips.hwid).toMatchObject({ text: '●  HWID готов', color: P.GREEN })
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).hwid).toBe(value)
+    expect(ctrl.getSnapshot().logs.some((l: any) => l.message === 'Аппаратный ID пересчитан.')).toBe(
+      true
+    )
+  })
+
+  it('detects the game folder via config', () => {
+    writeConfig()
+    m.detectGame.mockReturnValue({ root: 'E:\\Games\\STALZONE', isValid: () => true } as any)
+    const ctrl = startController()
+    expect(ctrl.detectGameFolder()).toBe('E:\\Games\\STALZONE')
+    m.detectGame.mockReturnValue(null)
+    expect(ctrl.detectGameFolder()).toBeNull()
+  })
+
+  it('reports emission/storm refresh preconditions', () => {
+    writeConfig({ emission_enabled: false, storm_enabled: false })
+    const ctrl = startController()
+    expect(ctrl.refreshEmission()).toEqual({ openSettings: true })
+    expect(ctrl.refreshStorm()).toEqual({ openSettings: true })
+
+    controller?.dispose()
+    writeConfig({
+      emission_enabled: true,
+      emission_region: 'eu',
+      stalzone_token: 'tok',
+      storm_enabled: true,
+      storm_region: 'eu'
+    })
+    const enabled = startController()
+    expect(enabled.refreshEmission()).toEqual({ openSettings: false })
+    expect(enabled.refreshStorm()).toEqual({ openSettings: false })
+    expect(m.fetchEmission).toHaveBeenCalledWith('tok', 'eu')
+    expect(m.fetchStorm).toHaveBeenCalledWith('eu')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Steam helpers
+// ---------------------------------------------------------------------------
+describe('AppController Steam integration', () => {
+  it('returns minimal dialog state and choices when Steam is unavailable', async () => {
+    writeConfig()
+    const ctrl = startController()
+    expect(await ctrl.getSteamDialogState()).toEqual({
+      available: false,
+      accounts: [],
+      activeId: '',
+      running: false
+    })
+    expect(await ctrl.getSteamChoices()).toEqual([
+      { value: '', label: 'Не привязывать Steam-аккаунт', account: null }
+    ])
+  })
+
+  it('lists sorted Steam accounts with derived display fields', async () => {
+    writeConfig()
+    const demo = steamAccount()
+    const bob = steamAccount({
+      steamid: '76561198000000002',
+      account_name: 'bob',
+      persona_name: '',
+      most_recent: false
+    })
+    seedProfiles([makeProfile('alpha', { steam_id: demo.steamid })])
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([bob, demo])
+    m.steam.activeAccount.mockResolvedValue(demo)
+    m.steam.isRunning.mockReturnValue(true)
+    const ctrl = startController()
+    const state = await ctrl.getSteamDialogState()
+    expect(state.available).toBe(true)
+    expect(state.activeId).toBe(demo.steamid)
+    expect(state.running).toBe(true)
+    expect(state.accounts.map((a) => a.steamid)).toEqual([bob.steamid, demo.steamid])
+    expect(state.accounts[0]).toMatchObject({
+      label: 'bob',
+      display_name: 'bob',
+      initials: 'ST'
+    })
+    expect(state.accounts[1]).toMatchObject({
+      label: 'Demo Persona (demo_steam)',
+      display_name: 'Demo Persona'
+    })
+
+    const choices = await ctrl.getSteamChoices('alpha')
+    expect(choices.map((c) => c.label)).toEqual([
+      'Не привязывать Steam-аккаунт',
+      'bob',
+      'Demo Persona (demo_steam)'
+    ])
+    expect(choices[2].account?.steamid).toBe(demo.steamid)
+  })
+
+  it('adds a missing bound account to Steam choices and deduplicates names', async () => {
+    writeConfig()
+    const a1 = steamAccount({ steamid: '76561198000000001', account_name: 'Same', persona_name: '' })
+    const a2 = steamAccount({ steamid: '76561198000000002', account_name: 'Same', persona_name: '' })
+    seedProfiles([
+      makeProfile('alpha', {
+        steam_id: '999',
+        steam_account: 'lost',
+        steam_persona: ''
+      })
+    ])
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([a1, a2])
+    const ctrl = startController()
+    const choices = await ctrl.getSteamChoices('alpha')
+    expect(choices.map((c) => c.label)).toEqual([
+      'Не привязывать Steam-аккаунт',
+      'Same',
+      'Same · 0002',
+      'lost (не сохранён)'
+    ])
+    expect(choices[3].account).toMatchObject({
+      steamid: '999',
+      account_name: 'lost'
+    })
+  })
+
+  it('switches, prepares login and opens Steam with logging', async () => {
+    writeConfig()
+    const account = steamAccount()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    m.steam.accountById.mockReturnValue(account)
+    const ctrl = startController()
+    await ctrl.steamSwitch(account.steamid)
+    expect(m.steam.switchAccount).toHaveBeenCalledWith(account.steamid, expect.any(Function))
+    let messages = ctrl.getSnapshot().logs.map((entry: any) => entry.message)
+    expect(messages).toContain('Steam: переключён на Demo Persona (demo_steam).')
+
+    await ctrl.steamPrepareLogin()
+    expect(m.steam.prepareLogin).toHaveBeenCalledWith(expect.any(Function))
+    await ctrl.steamOpenMain()
+    expect(m.steam.openSteam).toHaveBeenCalledWith(expect.any(Function))
+    messages = ctrl.getSnapshot().logs.map((entry: any) => entry.message)
+    expect(messages).toContain('Steam: открыт экран входа.')
+  })
+
+  it('links, rebinds and unlinks Steam accounts', async () => {
+    writeConfig()
+    const account = steamAccount()
+    seedProfiles([
+      makeProfile('alpha', {
+        steam_id: 'old',
+        steam_account: 'old_account',
+        steam_persona: 'Old Persona'
+      })
+    ])
+    m.steam.readAccounts.mockResolvedValue([account])
+    const ctrl = startController()
+
+    await expect(ctrl.steamLink('ghost', account.steamid)).rejects.toThrow(
+      'Сначала выберите аккаунт'
+    )
+    await expect(ctrl.steamLink('alpha', 'missing-id')).rejects.toThrow(
+      'Steam-аккаунт не найден.'
+    )
+
+    const linked = await ctrl.steamLink('alpha', account.steamid)
+    expect(linked.message).toBe(
+      'alpha будет использовать Steam-аккаунт Demo Persona (demo_steam).'
+    )
+    expect(new ProfileStore().get('alpha')).toMatchObject({
+      steam_id: account.steamid,
+      steam_account: 'demo_steam',
+      steam_persona: 'Demo Persona'
+    })
+
+    // Passing the same id again unlinks.
+    const same = await ctrl.steamLink('alpha', account.steamid)
+    expect(same.message).toBe('Steam отвязан от alpha.')
+    expect(new ProfileStore().get('alpha')).toMatchObject({
+      steam_id: '',
+      steam_account: '',
+      steam_persona: ''
+    })
+
+    // Null steamid also unlinks.
+    await ctrl.steamLink('alpha', null)
+    expect(new ProfileStore().get('alpha')?.steam_id).toBe('')
+  })
+
+  it('updates the Steam chip from the active account', async () => {
+    writeConfig()
+    const account = steamAccount({ persona_name: 'Очень_длинное_имя_игрока' })
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    m.steam.activeAccount.mockResolvedValue(account)
+    m.steam.isRunning.mockReturnValue(false)
+    const ctrl = startController()
+    await vi.waitFor(() =>
+      expect(ctrl.getSnapshot().chips.steam.text).toMatch(/^● {2}Steam: /)
+    )
+    expect(ctrl.getSnapshot().chips.steam).toMatchObject({
+      text: '●  Steam: Очень_длинное… (выкл)',
+      color: P.YELLOW,
+      ok: false
+    })
+
+    controller?.dispose()
+    m.steam.isRunning.mockReturnValue(true)
+    const running = startController()
+    await vi.waitFor(() =>
+      expect(running.getSnapshot().chips.steam).toMatchObject({
+        color: P.GREEN,
+        ok: true
+      })
+    )
+    expect(running.getSnapshot().chips.steam.text).toBe('●  Steam: Очень_длинное…')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Watchers
+// ---------------------------------------------------------------------------
+describe('AppController emission watcher', () => {
+  it('logs and notifies when an emission is active, then when it ends', async () => {
+    writeConfig({
+      emission_enabled: true,
+      emission_notify: true,
+      stalzone_token: 'tok'
+    })
+    const now = Date.now()
+    const start = new Date(now - 10 * 60_000)
+    const end = new Date(start.getTime() + 4 * 60_000)
+    const active = parsePayload({
+      currentStart: start.toISOString(),
+      previousStart: null,
+      previousEnd: null
+    })
+    const ended = parsePayload({
+      currentStart: null,
+      previousStart: start.toISOString(),
+      previousEnd: end.toISOString()
+    })
+    m.fetchEmission.mockResolvedValueOnce(active)
+    const ctrl = startController()
+    await vi.waitFor(() =>
+      expect(
+        ctrl.getSnapshot().logs.some((l: any) => l.message.startsWith('⚡ Выброс уже идёт: начался в'))
+      ).toBe(true)
+    )
+    expect(m.fetchEmission).toHaveBeenCalledWith('tok', 'ru')
+    expect(m.toast).toHaveBeenCalledWith(
+      '⚡ Выброс уже идёт',
+      expect.stringContaining('Выброс начался в'),
+      { sound: true }
+    )
+
+    m.fetchEmission.mockResolvedValueOnce(ended)
+    ;(ctrl as any).emissionWaiter.wake()
+    await vi.waitFor(() =>
+      expect(
+        ctrl.getSnapshot().logs.some((l: any) => l.message === 'Выброс закончился: длился 4 мин.')
+      ).toBe(true)
+    )
+    expect(m.toast).toHaveBeenCalledWith(
+      'Выброс закончился',
+      'Длился 4 мин. Можно выходить из укрытия.',
+      { sound: true }
+    )
+  })
+
+  it('logs emission API errors once per distinct message', async () => {
+    writeConfig({
+      emission_enabled: true,
+      emission_notify: false,
+      stalzone_token: 'tok'
+    })
+    m.fetchEmission.mockRejectedValue(new Error('HTTP 500'))
+    const ctrl = startController()
+    await vi.waitFor(() =>
+      expect(
+        ctrl.getSnapshot().logs.some((l: any) => l.message === 'Статус выброса недоступен: HTTP 500')
+      ).toBe(true)
+    )
+    expect(m.toast).not.toHaveBeenCalled()
+  })
+
+  it('handles the first quiet poll and settings resets', async () => {
+    const gameRoot = makeFakeGame(path.join(home, 'game'))
+    writeConfig({
+      game_root: gameRoot,
+      emission_enabled: true,
+      stalzone_token: 'tok',
+      emission_notify: true
+    })
+    const quiet = parsePayload({ currentStart: null, previousStart: null, previousEnd: null })
+    m.fetchEmission.mockResolvedValueOnce(quiet)
+    const ctrl = startController()
+    await vi.waitFor(() =>
+      expect(
+        ctrl
+          .getSnapshot()
+          .logs.some((l: any) => l.message === 'Выброс: сейчас тишина, прошлых выбросов в API нет.')
+      ).toBe(true)
+    )
+    expect(m.toast).not.toHaveBeenCalled()
+
+    // Settings change wakes the watcher with the new token/region immediately.
+    m.fetchEmission.mockImplementation(m.pending)
+    await ctrl.saveSettings({
+      ...ctrl.getSnapshot().config,
+      stalzone_token: 'new-token',
+      emission_region: 'eu'
+    } as any)
+    await vi.waitFor(() => expect(m.fetchEmission).toHaveBeenCalledWith('new-token', 'eu'))
+  })
+})
+
+describe('AppController snowstorm watcher', () => {
+  function payload(nowMs: number, region: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      server_time: nowMs,
+      regions: {
+        RU: {
+          known: true,
+          fresh: true,
+          agent_online: true,
+          game_connected: true,
+          updated_at: nowMs - 1000,
+          phase: null,
+          started_at: null,
+          expected_end_at: null,
+          forecast_at: null,
+          last_started_at: nowMs - 150 * 60_000,
+          last_ended_at: nowMs - 90 * 60_000,
+          phase_changed_at: nowMs - 90 * 60_000,
+          ...region
+        }
+      }
+    }
+  }
+
+  it('logs live phase transitions and sends storm notifications', async () => {
+    writeConfig({
+      emission_enabled: false,
+      storm_enabled: true,
+      storm_notify: true
+    })
+    let nowMs = Date.now()
+    const idle = parseStatus(payload(nowMs), 'ru')
+    const preparing = parseStatus(
+      payload(nowMs, {
+        phase: 'PREPARATION',
+        started_at: nowMs - 10_000,
+        expected_end_at: nowMs + 5 * 60_000,
+        forecast_at: nowMs + 2_000,
+        phase_changed_at: nowMs - 10_000
+      }),
+      'ru'
+    )
+    const active = parseStatus(
+      payload(nowMs, {
+        phase: 'ACTIVE',
+        started_at: nowMs - 5_000,
+        expected_end_at: nowMs + 29 * 60_000,
+        forecast_at: null,
+        phase_changed_at: nowMs - 5_000
+      }),
+      'ru'
+    )
+    m.fetchStorm.mockResolvedValueOnce(idle)
+    const ctrl = startController()
+    await vi.waitFor(() =>
+      expect(
+        ctrl
+          .getSnapshot()
+          .logs.some((l: any) =>
+            l.message.startsWith('❄ Снежная буря: сейчас тишина, последняя закончилась')
+          )
+      ).toBe(true)
+    )
+    expect(m.fetchStorm).toHaveBeenCalledWith('ru')
+    expect(m.toast).not.toHaveBeenCalled()
+
+    m.fetchStorm.mockResolvedValueOnce(preparing)
+    ;(ctrl as any).stormWaiter.wake()
+    await vi.waitFor(() =>
+      expect(
+        ctrl
+          .getSnapshot()
+          .logs.some((l: any) =>
+            l.message.startsWith('❄ Приближается снежная буря: начнётся через')
+          )
+      ).toBe(true)
+    )
+    expect(m.toast).toHaveBeenCalledWith(
+      '❄ Приближается снежная буря',
+      expect.stringContaining('Успейте укрыться!'),
+      { sound: true }
+    )
+
+    m.fetchStorm.mockResolvedValueOnce(active)
+    ;(ctrl as any).stormWaiter.wake()
+    await vi.waitFor(() =>
+      expect(
+        ctrl
+          .getSnapshot()
+          .logs.some(
+            (l: any) =>
+              l.message === '❄ Снежная буря началась: метель усиливается, продлится ~30 мин.'
+          )
+      ).toBe(true)
+    )
+    // PREPARATION → ACTIVE does not duplicate the "started" toast.
+    expect(m.toast.mock.calls.filter((call) => call[0] === '❄ Снежная буря началась')).toHaveLength(0)
+    expect(ctrl.getSnapshot().storm).toBeTruthy()
+    expect(m.toast).toHaveBeenCalledTimes(1)
+
+    nowMs = Date.now()
+    const ended = parseStatus(
+      payload(nowMs, {
+        phase: null,
+        started_at: null,
+        expected_end_at: null,
+        forecast_at: null,
+        last_started_at: nowMs - 10_000,
+        last_ended_at: nowMs - 2_000,
+        phase_changed_at: nowMs - 2_000
+      }),
+      'ru'
+    )
+    m.fetchStorm.mockResolvedValueOnce(ended)
+    ;(ctrl as any).stormWaiter.wake()
+    await vi.waitFor(() =>
+      expect(
+        ctrl
+          .getSnapshot()
+          .logs.some((l: any) => l.message.startsWith('❄ Снежная буря закончилась: длилась'))
+      ).toBe(true)
+    )
+    expect(m.toast).toHaveBeenCalledWith(
+      '❄ Снежная буря закончилась',
+      expect.stringContaining('Метель стихла. Длилась'),
+      { sound: true }
+    )
+  })
+
+  it('logs tracker errors without notifying', async () => {
+    writeConfig({
+      emission_enabled: false,
+      storm_enabled: true,
+      storm_notify: true
+    })
+    m.fetchStorm.mockRejectedValue(new Error('tracker timeout'))
+    const ctrl = startController()
+    await vi.waitFor(() =>
+      expect(
+        ctrl
+          .getSnapshot()
+          .logs.some((l: any) => l.message === 'Статус снежной бури недоступен: tracker timeout')
+      ).toBe(true)
+    )
+    expect(m.toast).not.toHaveBeenCalled()
+  })
+})
+
+// Small sanity check: ensure `newProfile` still matches expectations under mocks.
+describe('test harness sanity', () => {
+  it('creates profiles with defaults', () => {
+    expect(newProfile({ login: 'x' })).toMatchObject({
+      login: 'x',
+      license_accepted: true,
+      remember_password: false
+    })
+  })
+})

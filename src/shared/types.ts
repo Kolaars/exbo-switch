@@ -1,0 +1,286 @@
+/** Data contracts shared by the Electron main process, preload and renderer. */
+
+export const APP_NAME = 'ExboSwitch'
+export const APP_DISPLAY_NAME = 'EXBO Switch'
+export const APP_VERSION = '1.0.0'
+
+export type LogLevel = 'info' | 'ok' | 'warn' | 'error'
+
+export interface Config {
+  game_root: string
+  launcher_root: string
+  endpoint: string
+  memory_mb: number
+  hwid: string
+  install_id: string
+  server_id: string
+  close_running_on_switch: boolean
+  allow_multiple_instances: boolean
+  auto_refresh_on_start: boolean
+  confirm_before_close: boolean
+  auto_switch_steam: boolean
+  theme: string
+  last_profile: string
+  first_run_done: boolean
+  stalzone_token: string
+  emission_region: string
+  emission_enabled: boolean
+  emission_notify: boolean
+  storm_region: string
+  storm_enabled: boolean
+  storm_notify: boolean
+}
+
+/** Internal profile shape. Mirrors profiles.dat JSON field-for-field. */
+export interface Profile {
+  login: string
+  session: string
+  display_login: string
+  password: string
+  remember_password: boolean
+  email_hint: string
+  license_accepted: boolean
+  steam_id: string
+  steam_account: string
+  steam_persona: string
+  note: string
+  added_at: string
+  last_used: string
+}
+
+export type PaletteColor = string
+
+export interface ProfileStatusView {
+  text: string
+  color: PaletteColor
+  bg: PaletteColor
+}
+
+/** Profile data safe to expose to the renderer (no session/password). */
+export interface ProfileView {
+  login: string
+  display_login: string
+  name: string
+  initials: string
+  email_hint: string
+  license_accepted: boolean
+  steam_id: string
+  steam_account: string
+  steam_persona: string
+  note: string
+  added_at: string
+  last_used: string
+  remember_password: boolean
+  has_password: boolean
+  session_present: boolean
+  status: ProfileStatusView
+  checking: boolean
+  last_error: string
+  running: boolean
+  selected: boolean
+  /** Detail-panel meta line pieces (already formatted). */
+  meta: string[]
+  /** Detail-panel hint text and colour. */
+  hint: string
+  hintColor: string
+}
+
+export interface EmissionView {
+  stateText: string
+  stateColor: string
+  detailText: string
+  detailColor: string
+  updatedText: string
+  updatedColor: string
+  barBg: string
+  barBorder: string
+  tooltip: string
+}
+
+export interface StormView {
+  stateText: string
+  stateColor: string
+  detailText: string
+  detailColor: string
+  updatedText: string
+  updatedColor: string
+  barBg: string
+  barBorder: string
+  tooltip: string
+}
+
+export interface ChipView {
+  text: string
+  color: string
+  ok: boolean
+}
+
+export interface LogEntry {
+  id: number
+  time: string
+  level: LogLevel
+  prefix: string
+  message: string
+}
+
+export interface SteamAccount {
+  steamid: string
+  account_name: string
+  persona_name: string
+  auto_login: boolean
+  most_recent: boolean
+  timestamp: number
+  remember_password: boolean
+}
+
+export interface SteamChipView {
+  text: string
+  color: string
+}
+
+export interface AppSnapshot {
+  version: string
+  config: Config
+  install: { root: string } | null
+  profiles: ProfileView[]
+  selectedLogin: string
+  busy: boolean
+  runningPid: number | null
+  runningLogin: string
+  statusText: string
+  statusColor: string
+  logs: LogEntry[]
+  emission: EmissionView
+  storm: StormView
+  chips: {
+    game: ChipView
+    hwid: ChipView
+    steam: ChipView
+  }
+  endpointLabel: string
+  storeError: string
+}
+
+export interface SteamAccountView extends SteamAccount {
+  label: string
+  display_name: string
+  initials: string
+}
+
+export interface SteamChoice {
+  value: string
+  label: string
+  account: SteamAccount | null
+}
+
+export interface SteamDialogState {
+  available: boolean
+  accounts: SteamAccountView[]
+  activeId: string
+  running: boolean
+}
+
+export interface CurrentExboInfo {
+  ok: boolean
+  login?: string
+  sessionShort?: string
+  exists?: boolean
+  error?: string
+}
+
+export interface SettingsInput {
+  game_root: string
+  launcher_root: string
+  endpoint: string
+  memory_mb: number
+  auto_refresh_on_start: boolean
+  allow_multiple_instances: boolean
+  confirm_before_close: boolean
+  auto_switch_steam: boolean
+  stalzone_token: string
+  emission_region: string
+  emission_enabled: boolean
+  emission_notify: boolean
+  storm_region: string
+  storm_enabled: boolean
+  storm_notify: boolean
+}
+
+export interface AddPasswordInput {
+  login: string
+  password: string
+  remember: boolean
+  steamId?: string
+}
+
+export interface AddSessionInput {
+  login: string
+  session: string
+  steamId?: string
+}
+
+export interface EditProfileInput {
+  login: string
+  password: string
+  remember: boolean
+  steamId: string
+}
+
+export interface HwidResult {
+  value: string
+}
+
+export interface SteamLinkResult {
+  message: string
+}
+
+export interface IpcOk<T> {
+  ok: true
+  value: T
+}
+
+export interface IpcFail {
+  ok: false
+  error: string
+}
+
+export type IpcResult<T> = IpcOk<T> | IpcFail
+
+/** API exposed by the preload script on window.exboswitch. */
+export type ShortcutName = 'refresh'
+
+export interface ExboSwitchApi {
+  getSnapshot(): Promise<AppSnapshot>
+  onState(callback: (snapshot: AppSnapshot) => void): () => void
+  onShortcut(callback: (name: ShortcutName) => void): () => void
+
+  selectProfile(login: string): Promise<void>
+  refreshSelected(): Promise<void>
+  refreshProfile(login: string): Promise<void>
+  playSelected(): Promise<void>
+  playProfile(login: string): Promise<void>
+  stopGame(): Promise<void>
+  importCurrentAccount(): Promise<void>
+  clearLog(): Promise<void>
+
+  getCurrentExboInfo(): Promise<CurrentExboInfo>
+  addAccountWithPassword(input: AddPasswordInput): Promise<void>
+  addAccountWithSession(input: AddSessionInput): Promise<void>
+  addCurrentAccount(steamId?: string): Promise<void>
+  editProfile(input: EditProfileInput): Promise<void>
+  removeProfile(login: string): Promise<boolean>
+
+  getSteamChoices(profileLogin?: string): Promise<SteamChoice[]>
+  getSteamDialogState(): Promise<SteamDialogState>
+  steamSwitch(steamid: string): Promise<void>
+  steamPrepareLogin(): Promise<void>
+  steamOpenMain(): Promise<void>
+  steamLink(login: string, steamid: string | null): Promise<SteamLinkResult>
+
+  saveSettings(input: SettingsInput): Promise<void>
+  pickDirectory(title: string, initial: string): Promise<string | null>
+  detectGameFolder(): Promise<string | null>
+  recomputeHwid(): Promise<HwidResult>
+  refreshEmission(): Promise<{ openSettings: boolean }>
+  refreshStorm(): Promise<{ openSettings: boolean }>
+}

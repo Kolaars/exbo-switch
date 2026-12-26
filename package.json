@@ -1,0 +1,89 @@
+{
+  "name": "exboswitch",
+  "version": "1.0.0",
+  "description": "ExboSwitch — launcher and account switcher for STALZONE (EXBO)",
+  "main": "out/main/index.js",
+  "author": {
+    "name": "Kolaars",
+    "email": "kolaars@users.noreply.github.com"
+  },
+  "license": "MIT",
+  "homepage": "https://exbo.kolaars.ru/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Kolaars/exbo-switch.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Kolaars/exbo-switch/issues"
+  },
+  "private": true,
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "package": "electron-vite build && electron-builder --win portable --x64",
+    "package:dir": "electron-vite build && electron-builder --win dir --x64"
+  },
+  "dependencies": {
+    "bcryptjs": "3.0.3",
+    "koffi": "3.5.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "electron": "44.9.0",
+    "electron-builder": "26.18.0",
+    "electron-vite": "6.0.0",
+    "typescript": "5.9.3",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  },
+  "build": {
+    "appId": "ru.exbo.exboswitch",
+    "productName": "ExboSwitch",
+    "copyright": "ExboSwitch",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/@koromix/koffi-win32-x64/**",
+      "node_modules/koffi/**"
+    ],
+    "extraResources": [
+      {
+        "from": "bin",
+        "to": "bin"
+      },
+      {
+        "from": "assets",
+        "to": "assets"
+      }
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "ExboSwitch.exe"
+    }
+  }
+}
