@@ -2,11 +2,21 @@
 import path from 'node:path'
 import { BrowserWindow, Menu, app, dialog, ipcMain, nativeTheme, shell } from 'electron'
 import { APP_DISPLAY_NAME } from '../shared/types'
-import type { AddPasswordInput, AddSessionInput, AppSnapshot, EditProfileInput, IpcResult, SettingsInput } from '../shared/types'
+import type {
+  AddPasswordInput,
+  AddSessionInput,
+  AppSnapshot,
+  EditProfileInput,
+  ExternalLinkKind,
+  IpcResult,
+  SettingsInput,
+  UpdateView
+} from '../shared/types'
 import { AppController } from './controller'
 import type { ControllerDialogs } from './controller'
 import { friendlyError } from './errors'
 import { configureRuntimePaths, resourcePath } from './paths'
+import { resolveInstallTarget } from './updater'
 
 const isDev = !app.isPackaged
 let mainWindow: BrowserWindow | null = null
@@ -88,6 +98,19 @@ function registerIpc(): void {
   handle('api:recomputeHwid', () => ctrl().recomputeHwid())
   handle('api:refreshEmission', () => ctrl().refreshEmission())
   handle('api:refreshStorm', () => ctrl().refreshStorm())
+
+  handle<UpdateView>('api:checkForUpdates', () => ctrl().checkForUpdates())
+  handle<UpdateView>('api:downloadUpdate', () => ctrl().downloadUpdate())
+  handle<void>('api:installUpdate', async () => {
+    await ctrl().installUpdate()
+    // Let the IPC reply reach the renderer before the helper replaces the exe.
+    setTimeout(() => app.quit(), 250)
+  })
+  handle<UpdateView>('api:skipUpdate', () => ctrl().skipUpdate())
+  handle<void>('api:openLink', async (kind: ExternalLinkKind) => {
+    const url = ctrl().externalUrl(kind)
+    await shell.openExternal(url)
+  })
 }
 
 function createDialogs(): ControllerDialogs {
@@ -190,7 +213,9 @@ if (!gotLock) {
     applyRuntimePaths()
     registerIpc()
     createWindow()
-    controller = new AppController(createDialogs())
+    controller = new AppController(createDialogs(), {
+      updateTarget: resolveInstallTarget(process.env, app.isPackaged)
+    })
     controller.setOnChange((snapshot) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('state:changed', snapshot)

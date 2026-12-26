@@ -72,6 +72,8 @@ export function makeConfig(home: string, overrides: Partial<Config> = {}): Confi
     storm_region: 'ru',
     storm_enabled: false,
     storm_notify: false,
+    auto_check_updates: true,
+    skipped_update_version: '',
     ...overrides
   }
 }

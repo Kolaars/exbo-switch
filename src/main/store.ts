@@ -230,7 +230,9 @@ export function defaultConfig(): Config {
     emission_notify: true,
     storm_region: '',
     storm_enabled: true,
-    storm_notify: true
+    storm_notify: true,
+    auto_check_updates: true,
+    skipped_update_version: ''
   }
 }
 

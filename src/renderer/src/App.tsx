@@ -11,11 +11,13 @@ import {
   Wordmark
 } from './components/Chrome'
 import {
+  AboutModal,
   AddAccountModal,
   EditAccountModal,
   HelpModal,
   SettingsModal,
-  SteamModal
+  SteamModal,
+  UpdateModal
 } from './components/Modals'
 import { Icon, TooltipProvider } from './components/ui'
 import heroArt from './assets/hero_art.jpg'
@@ -26,6 +28,8 @@ type ModalState =
   | { kind: 'help' }
   | { kind: 'steam' }
   | { kind: 'settings' }
+  | { kind: 'update' }
+  | { kind: 'about' }
   | null
 
 interface MenuState {
@@ -341,6 +345,8 @@ export default function App(): React.JSX.Element {
           onHelp={() => setModal({ kind: 'help' })}
           onSettings={() => setModal({ kind: 'settings' })}
           onSteamClick={() => setModal({ kind: 'steam' })}
+          onUpdate={() => setModal({ kind: 'update' })}
+          onAbout={() => setModal({ kind: 'about' })}
         />
 
         <div className="main">
@@ -413,7 +419,21 @@ export default function App(): React.JSX.Element {
           <SettingsModal
             config={snapshot.config}
             installRoot={snapshot.install?.root ?? ''}
+            update={snapshot.update}
+            onOpenUpdate={() => setModal({ kind: 'update' })}
+            onOpenAbout={() => setModal({ kind: 'about' })}
             onClose={closeModal}
+          />
+        ) : null}
+        {modal?.kind === 'update' ? (
+          <UpdateModal update={snapshot.update} onClose={closeModal} />
+        ) : null}
+        {modal?.kind === 'about' ? (
+          <AboutModal
+            version={snapshot.version}
+            update={snapshot.update}
+            onClose={closeModal}
+            onOpenUpdate={() => setModal({ kind: 'update' })}
           />
         ) : null}
 

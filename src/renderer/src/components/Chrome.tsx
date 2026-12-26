@@ -1,28 +1,113 @@
 import React, { useEffect, useRef } from 'react'
-import type { AppSnapshot, EmissionView, LogEntry, ProfileView, StormView } from '../../../shared/types'
+import type {
+  AppSnapshot,
+  EmissionView,
+  LogEntry,
+  ProfileView,
+  StormView,
+  UpdateView
+} from '../../../shared/types'
 import { Icon, Tip } from './ui'
 
 // ---------------------------------------------------------------------------
 // Top bar
 // ---------------------------------------------------------------------------
+interface UpdatePill {
+  label: string
+  tone: 'accent' | 'green'
+  busy: boolean
+  tip: string
+}
+
+function updatePillFor(update: UpdateView): UpdatePill | null {
+  if (update.status === 'available' && !update.skipped) {
+    return {
+      label: `Доступно v${update.latestVersion}`,
+      tone: 'accent',
+      busy: false,
+      tip: 'Доступно новое обновление ExboSwitch. Нажмите, чтобы посмотреть изменения.'
+    }
+  }
+  if (update.status === 'downloading') {
+    const percent =
+      update.totalBytes > 0
+        ? Math.min(100, Math.round((update.downloadedBytes / update.totalBytes) * 100))
+        : 0
+    return {
+      label: update.totalBytes > 0 ? `Загрузка ${percent}%` : 'Загрузка…',
+      tone: 'accent',
+      busy: true,
+      tip: 'Идёт загрузка обновления. Нажмите, чтобы открыть подробности.'
+    }
+  }
+  if (update.status === 'ready') {
+    return {
+      label: 'Обновление готово',
+      tone: 'green',
+      busy: false,
+      tip: 'Обновление загружено и проверено. Нажмите, чтобы установить и перезапустить лаунчер.'
+    }
+  }
+  if (update.status === 'installing') {
+    return {
+      label: 'Установка…',
+      tone: 'green',
+      busy: true,
+      tip: 'Лаунчер перезапустится автоматически.'
+    }
+  }
+  return null
+}
+
 export function TopBar({
   snapshot,
   onHelp,
   onSettings,
-  onSteamClick
+  onSteamClick,
+  onUpdate,
+  onAbout
 }: {
   snapshot: AppSnapshot
   onHelp: () => void
   onSettings: () => void
   onSteamClick: () => void
+  onUpdate: () => void
+  onAbout: () => void
 }): React.JSX.Element {
   const { chips, version } = snapshot
+  const updatePill = updatePillFor(snapshot.update)
   return (
     <header className="topbar">
       <div className="brand">
         <img className="brand-logo" src="icon.ico" alt="" draggable={false} />
         <span className="brand-name">EXBO SWITCH</span>
-        <span className="version-pill">v{version}</span>
+        <button
+          type="button"
+          className="version-pill"
+          onClick={onAbout}
+          title="О программе"
+          aria-label={`О программе ExboSwitch ${version}`}
+        >
+          v{version}
+        </button>
+        {updatePill ? (
+          <Tip text={updatePill.tip}>
+            <button
+              type="button"
+              className={`update-pill update-pill-${updatePill.tone}${
+                updatePill.busy ? ' update-pill-busy' : ''
+              }`}
+              onClick={onUpdate}
+            >
+              {updatePill.busy ? (
+                <span className="spinner update-pill-spinner" aria-hidden="true" />
+              ) : (
+                <Icon name="download" size={12} />
+              )}
+              <span>{updatePill.label}</span>
+            </button>
+          </Tip>
+        ) : null}
       </div>
 
       <div className="top-chips">

@@ -16,6 +16,7 @@ import type {
   CurrentExboInfo,
   EditProfileInput,
   EmissionView,
+  ExternalLinkKind,
   HwidResult,
   LogEntry,
   LogLevel,
@@ -28,7 +29,8 @@ import type {
   SteamChoice,
   SteamDialogState,
   SteamLinkResult,
-  StormView
+  StormView,
+  UpdateView
 } from '../shared/types'
 import { ExboApi } from './api'
 import type { EmissionData } from './emission'
@@ -84,6 +86,8 @@ import {
 import * as steam from './steam'
 import { ConfigStore, ProfileStore, StoreError, cloneProfile, newProfile, profileInitials, profileName, readCurrentExboAccount, utcNow } from './store'
 import { fetchEmission } from './emission'
+import { AutoUpdater, EXTERNAL_LINKS, emptyUpdateView } from './updater'
+import type { InstallTarget } from './updater'
 
 const MAX_UI_LOGS = 600
 const TRIM_UI_LOGS = 120
@@ -95,6 +99,11 @@ export interface ControllerDialogs {
   confirm(title: string, message: string): Promise<boolean>
   info(title: string, message: string): Promise<void>
   error(title: string, message: string): Promise<void>
+}
+
+export interface ControllerOptions {
+  /** Where (and whether) the portable ExboSwitch.exe can be replaced in place. */
+  updateTarget?: InstallTarget
 }
 
 const defaultDialogs: ControllerDialogs = {
@@ -184,7 +193,9 @@ function statusBg(color: string): string {
 
 export class AppController {
   private readonly dialogs: ControllerDialogs
+  private readonly updateTarget: InstallTarget
   private onChange: ((snapshot: AppSnapshot) => void) | null = null
+  private updater: AutoUpdater | null = null
 
   private closing = false
   private busy = false
@@ -243,8 +254,9 @@ export class AppController {
 
   private lastSnapshotJson = ''
 
-  constructor(dialogs: ControllerDialogs = defaultDialogs) {
+  constructor(dialogs: ControllerDialogs = defaultDialogs, options: ControllerOptions = {}) {
     this.dialogs = dialogs
+    this.updateTarget = options.updateTarget ?? { supported: false, targetExe: '' }
   }
 
   setOnChange(callback: ((snapshot: AppSnapshot) => void) | null): void {
@@ -293,7 +305,20 @@ export class AppController {
     }
     this.pollTimer = setTimeout(() => this.pollRunningGame(), 2500)
     this.tickTimer = setInterval(() => this.tick(), 1000)
+    this.updater = new AutoUpdater({
+      currentVersion: APP_VERSION,
+      installSupported: this.updateTarget.supported,
+      targetExe: this.updateTarget.targetExe,
+      workDir: path.join(getRuntimePaths().dataDir, 'updates'),
+      autoCheck: Boolean(this.cfg.auto_check_updates),
+      skippedVersion: this.cfg.skipped_update_version,
+      onChange: () => this.pushSnapshot(),
+      log: (message, level = 'info') => this.log(message, level)
+    })
     this.pushSnapshot()
+    if (this.cfg.auto_check_updates) {
+      void this.updater.check({ silent: true })
+    }
   }
 
   dispose(): void {
@@ -305,6 +330,8 @@ export class AppController {
     }
     this.emissionWaiter?.stop()
     this.stormWaiter?.stop()
+    this.updater?.dispose()
+    this.updater = null
     if (this.tickTimer) clearInterval(this.tickTimer)
     if (this.pollTimer) clearTimeout(this.pollTimer)
     if (this.autoRefreshTimer) clearTimeout(this.autoRefreshTimer)
@@ -595,8 +622,17 @@ export class AppController {
         steam: { ...this.steamChip }
       },
       endpointLabel: String(this.cfg.endpoint || '').replace(/^https?:\/\//, ''),
-      storeError: this.storeError
+      storeError: this.storeError,
+      update: this.currentUpdateView()
     }
+  }
+
+  private currentUpdateView(): UpdateView {
+    if (this.updater) return this.updater.getView()
+    return emptyUpdateView(APP_VERSION, {
+      autoCheck: this.cfg ? Boolean(this.cfg.auto_check_updates) : true,
+      installSupported: this.updateTarget.supported
+    })
   }
 
   getSnapshot(): AppSnapshot {
@@ -1999,6 +2035,9 @@ export class AppController {
     const emissionChanged =
       emissionToken !== oldToken || emissionRegion !== oldRegion || emissionEnabled !== oldEnabled
     const stormChanged = stormRegion !== oldStormRegion || stormEnabled !== oldStormEnabled
+    const oldAutoCheck = Boolean(oldCfg.auto_check_updates)
+    const autoCheckUpdates =
+      typeof input.auto_check_updates === 'boolean' ? input.auto_check_updates : oldAutoCheck
 
     this.cfgStore.update({
       game_root: gameRoot,
@@ -2015,14 +2054,73 @@ export class AppController {
       emission_notify: emissionNotify,
       storm_region: stormRegion,
       storm_enabled: stormEnabled,
-      storm_notify: stormNotify
+      storm_notify: stormNotify,
+      auto_check_updates: autoCheckUpdates
     })
     this.cfg = this.cfgStore.config
     this.updateGameChip()
     if (emissionChanged) this.onEmissionSettingsChanged()
     if (stormChanged) this.onStormSettingsChanged()
+    if (autoCheckUpdates !== oldAutoCheck && this.updater) {
+      this.updater.setAutoCheck(autoCheckUpdates)
+      if (autoCheckUpdates) void this.updater.check({ silent: true })
+    }
     this.log('Настройки сохранены.', 'ok')
     this.pushSnapshot()
+  }
+
+  // ------------------------------------------------------------------
+  // Updates
+  // ------------------------------------------------------------------
+  getUpdateView(): UpdateView {
+    return this.currentUpdateView()
+  }
+
+  /** Manual check: clears a skipped version so the banner can show up again. */
+  async checkForUpdates(): Promise<UpdateView> {
+    if (!this.updater) throw new Error('Приложение ещё не готово')
+    if (this.cfg.skipped_update_version) {
+      this.cfgStore.update({ skipped_update_version: '' })
+      this.cfg = this.cfgStore.config
+      this.updater.setSkippedVersion('')
+    }
+    const view = await this.updater.check({ silent: false })
+    this.pushSnapshot()
+    return view
+  }
+
+  async downloadUpdate(): Promise<UpdateView> {
+    if (!this.updater) throw new Error('Приложение ещё не готово')
+    const view = await this.updater.download()
+    this.pushSnapshot()
+    return view
+  }
+
+  async installUpdate(): Promise<void> {
+    if (!this.updater) throw new Error('Приложение ещё не готово')
+    await this.updater.install()
+    this.pushSnapshot()
+  }
+
+  async skipUpdate(): Promise<UpdateView> {
+    if (!this.updater) throw new Error('Приложение ещё не готово')
+    const view = this.updater.getView()
+    if (view.status !== 'available' || !view.latestVersion) return view
+    this.cfgStore.update({ skipped_update_version: view.latestVersion })
+    this.cfg = this.cfgStore.config
+    this.updater.setSkippedVersion(view.latestVersion)
+    this.log(`Уведомление об обновлении ${view.latestVersion} скрыто до следующей проверки.`, 'info')
+    this.pushSnapshot()
+    return this.updater.getView()
+  }
+
+  externalUrl(kind: ExternalLinkKind): string {
+    const key = String(kind)
+    const url = Object.prototype.hasOwnProperty.call(EXTERNAL_LINKS, key)
+      ? (EXTERNAL_LINKS as Record<string, string | undefined>)[key]
+      : undefined
+    if (!url) throw new Error('Неизвестная ссылка.')
+    return url
   }
 
   detectGameFolder(): string | null {

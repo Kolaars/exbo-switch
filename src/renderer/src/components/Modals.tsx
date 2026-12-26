@@ -3,10 +3,12 @@ import { PALETTE as P } from '../../../shared/palette'
 import type {
   Config,
   CurrentExboInfo,
+  ExternalLinkKind,
   ProfileView,
   SettingsInput,
   SteamChoice,
-  SteamDialogState
+  SteamDialogState,
+  UpdateView
 } from '../../../shared/types'
 import { ConfirmDialog, Field, Icon, Modal, Select, StatusLine, Switch } from './ui'
 
@@ -755,6 +757,571 @@ export function SteamModal({
 }
 
 // ---------------------------------------------------------------------------
+// Updates / About
+// ---------------------------------------------------------------------------
+function updateHasRelease(update: UpdateView): boolean {
+  return (
+    Boolean(update.latestVersion) &&
+    (update.status === 'available' ||
+      update.status === 'downloading' ||
+      update.status === 'ready' ||
+      update.status === 'installing')
+  )
+}
+
+function updateStatusTitle(update: UpdateView): string {
+  switch (update.status) {
+    case 'idle':
+      return 'Обновления не проверялись'
+    case 'checking':
+      return 'Проверяю обновления…'
+    case 'up-to-date':
+      return `Установлена последняя версия ${update.currentVersion}`
+    case 'available':
+      return `Доступно обновление ${update.latestVersion}`
+    case 'downloading':
+      return `Загрузка обновления ${update.latestVersion}…`
+    case 'ready':
+      return `Обновление ${update.latestVersion} готово к установке`
+    case 'installing':
+      return 'Установка обновления…'
+    case 'error':
+      return 'Не удалось проверить обновления'
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 МБ'
+  const mb = bytes / (1024 * 1024)
+  return `${mb.toFixed(mb >= 100 ? 0 : 1)} МБ`
+}
+
+function formatLongDate(iso: string): string {
+  if (!iso) return ''
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })
+}
+
+function formatCheckTime(ms: number): string {
+  if (!ms) return ''
+  const date = new Date(ms)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleString('ru-RU', {
+    day: 'numeric',
+    month: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  })
+}
+
+function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = []
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g
+  let last = 0
+  let index = 0
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > last) nodes.push(text.slice(last, match.index))
+    const token = match[0]
+    if (token.startsWith('**')) {
+      nodes.push(<strong key={`${keyPrefix}-b${index++}`}>{token.slice(2, -2)}</strong>)
+    } else if (token.startsWith('`')) {
+      nodes.push(<code key={`${keyPrefix}-c${index++}`}>{token.slice(1, -1)}</code>)
+    } else {
+      const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)
+      nodes.push(
+        <span key={`${keyPrefix}-l${index++}`}>{link ? link[1] : token}</span>
+      )
+    }
+    last = match.index + token.length
+  }
+  if (last < text.length) nodes.push(text.slice(last))
+  return nodes
+}
+
+function ReleaseNotes({ notes }: { notes: string }): React.JSX.Element {
+  const lines = notes.replace(/\r\n?/g, '\n').split('\n')
+  const blocks: React.ReactNode[] = []
+  let bullets: string[] = []
+  const flush = (): void => {
+    if (!bullets.length) return
+    const id = blocks.length
+    blocks.push(
+      <ul key={`ul-${id}`} className="update-notes-list">
+        {bullets.map((item, i) => (
+          <li key={i}>{renderInline(item, `li-${id}-${i}`)}</li>
+        ))}
+      </ul>
+    )
+    bullets = []
+  }
+  lines.forEach((raw, idx) => {
+    const line = raw.trim()
+    if (!line) {
+      flush()
+      return
+    }
+    const bullet = /^[-*•]\s+(.*)$/.exec(line)
+    if (bullet) {
+      bullets.push(bullet[1])
+      return
+    }
+    flush()
+    const heading = /^#{1,4}\s+(.*)$/.exec(line)
+    if (heading) {
+      blocks.push(
+        <div key={`h-${idx}`} className="update-notes-heading">
+          {renderInline(heading[1], `h-${idx}`)}
+        </div>
+      )
+      return
+    }
+    if (/^---+$/.test(line)) return
+    blocks.push(<p key={`p-${idx}`}>{renderInline(line, `p-${idx}`)}</p>)
+  })
+  flush()
+  return <div className="update-notes">{blocks}</div>
+}
+
+function openExternal(kind: ExternalLinkKind, onError: (message: string) => void): void {
+  void window.exboswitch.openLink(kind).catch((exc) => onError(errorText(exc)))
+}
+
+export function UpdateModal({
+  update,
+  onClose
+}: {
+  update: UpdateView
+  onClose: () => void
+}): React.JSX.Element {
+  const mounted = useMounted()
+  const [busy, setBusy] = useState(false)
+  const [confirmInstall, setConfirmInstall] = useState(false)
+  const [actionError, setActionError] = useState('')
+  const status = update.status
+  const showRelease = updateHasRelease(update)
+  const canDownload = update.installSupported && update.downloadAvailable
+  const updateBusy = status === 'checking' || status === 'downloading' || status === 'installing'
+  const percent =
+    update.totalBytes > 0
+      ? Math.min(100, Math.round((update.downloadedBytes / update.totalBytes) * 100))
+      : 0
+  const error = actionError || update.error
+  const published = formatLongDate(update.publishedAt)
+
+  const runCheck = async (): Promise<void> => {
+    if (busy || updateBusy) return
+    setBusy(true)
+    setActionError('')
+    try {
+      await window.exboswitch.checkForUpdates()
+    } catch (exc) {
+      if (mounted.current) setActionError(errorText(exc))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
+  const download = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setActionError('')
+    try {
+      await window.exboswitch.downloadUpdate()
+    } catch (exc) {
+      if (mounted.current) setActionError(errorText(exc))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
+  const install = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setActionError('')
+    try {
+      await window.exboswitch.installUpdate()
+      // On success the main process quits shortly; keep the buttons disabled.
+    } catch (exc) {
+      if (!mounted.current) return
+      setBusy(false)
+      setConfirmInstall(false)
+      setActionError(errorText(exc))
+    }
+  }
+
+  const skip = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setActionError('')
+    try {
+      await window.exboswitch.skipUpdate()
+      onClose()
+    } catch (exc) {
+      if (!mounted.current) return
+      setBusy(false)
+      setActionError(errorText(exc))
+    }
+  }
+
+  const footer = (
+    <div className="update-foot">
+      <div className="update-foot-left">
+        {showRelease && status === 'available' && !update.skipped ? (
+          <button
+            type="button"
+            className="btn btn-ghost btn-compact"
+            disabled={busy}
+            onClick={() => void skip()}
+          >
+            Скрыть уведомление
+          </button>
+        ) : null}
+      </div>
+      <div className="update-foot-actions">
+        {showRelease && status === 'available' ? (
+          <>
+            <button
+              type="button"
+              className="btn btn-panel"
+              disabled={busy}
+              onClick={() => void runCheck()}
+            >
+              Проверить снова
+            </button>
+            {canDownload ? (
+              <button
+                type="button"
+                className="btn btn-accent"
+                disabled={busy}
+                onClick={() => void download()}
+              >
+                <Icon name="download" size={14} />
+                Скачать обновление
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-accent"
+                onClick={() => openExternal('latest', setActionError)}
+              >
+                <Icon name="external" size={13} />
+                Открыть на GitHub
+              </button>
+            )}
+          </>
+        ) : null}
+        {status === 'downloading' ? (
+          <button type="button" className="btn btn-panel" onClick={onClose}>
+            Свернуть
+          </button>
+        ) : null}
+        {status === 'ready' ? (
+          <>
+            <button type="button" className="btn btn-panel" disabled={busy} onClick={onClose}>
+              Позже
+            </button>
+            <button
+              type="button"
+              className="btn btn-accent"
+              disabled={busy}
+              onClick={() => setConfirmInstall(true)}
+            >
+              <Icon name="refresh" size={14} />
+              Установить и перезапустить
+            </button>
+          </>
+        ) : null}
+        {status === 'installing' ? (
+          <button type="button" className="btn btn-accent" disabled>
+            <span className="spinner" aria-hidden="true" />
+            Перезапуск…
+          </button>
+        ) : null}
+        {!showRelease ? (
+          <>
+            <button
+              type="button"
+              className="btn btn-panel"
+              onClick={() => openExternal('latest', setActionError)}
+            >
+              <Icon name="external" size={13} />
+              GitHub
+            </button>
+            <button
+              type="button"
+              className="btn btn-accent"
+              disabled={busy || updateBusy}
+              onClick={() => void runCheck()}
+            >
+              {busy || status === 'checking' ? (
+                <span className="spinner" aria-hidden="true" />
+              ) : (
+                <Icon name="refresh" size={13} />
+              )}
+              Проверить обновления
+            </button>
+          </>
+        ) : null}
+      </div>
+    </div>
+  )
+
+  return (
+    <>
+      <Modal
+        title={status === 'ready' ? 'Обновление готово' : 'Обновление ExboSwitch'}
+        subtitle={`Установлена версия ${update.currentVersion}${
+          showRelease ? ` · Доступна версия ${update.latestVersion}` : ''
+        }`}
+        onClose={onClose}
+        width={620}
+        className="modal-update"
+        footer={footer}
+      >
+        {showRelease ? (
+          <>
+            <div className="update-release">
+              <div className="update-release-main">
+                <span className="update-version-badge">v{update.latestVersion}</span>
+                <div className="update-release-text">
+                  <div className="update-release-name">
+                    {update.releaseName || `ExboSwitch ${update.latestVersion}`}
+                  </div>
+                  {published ? (
+                    <div className="update-release-date">Опубликовано {published}</div>
+                  ) : null}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-panel btn-compact"
+                onClick={() => openExternal('latest', setActionError)}
+              >
+                <Icon name="external" size={12} />
+                GitHub
+              </button>
+            </div>
+
+            {update.notes ? (
+              <ReleaseNotes notes={update.notes} />
+            ) : (
+              <div className="update-notes-empty">В описании релиза нет списка изменений.</div>
+            )}
+
+            {status === 'downloading' || status === 'ready' || status === 'installing' ? (
+              <div className="update-progress">
+                <div className="update-progress-head">
+                  <span>
+                    {status === 'downloading'
+                      ? `Загрузка ExboSwitch.exe… ${percent}%`
+                      : status === 'ready'
+                        ? 'Файл загружен и проверен по SHA-256'
+                        : 'Установка и перезапуск…'}
+                  </span>
+                  {status === 'downloading' && update.totalBytes > 0 ? (
+                    <span className="update-progress-size">
+                      {formatBytes(update.downloadedBytes)} / {formatBytes(update.totalBytes)}
+                    </span>
+                  ) : null}
+                </div>
+                <div
+                  className="update-progress-track"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={status === 'downloading' ? percent : 100}
+                >
+                  <div
+                    className={`update-progress-fill${status === 'ready' ? ' done' : ''}${
+                      status === 'installing' ? ' indeterminate' : ''
+                    }`}
+                    style={{ width: `${status === 'downloading' ? percent : 100}%` }}
+                  />
+                </div>
+              </div>
+            ) : null}
+
+            {!update.installSupported ? (
+              <div className="update-note">
+                Автоматическая установка доступна только в portable-сборке ExboSwitch.exe.
+                Скачайте новую версию со страницы релиза.
+              </div>
+            ) : !update.downloadAvailable ? (
+              <div className="update-note">
+                В релизе не найден файл ExboSwitch.exe с контрольной суммой SHA-256 —
+                скачайте обновление вручную с GitHub.
+              </div>
+            ) : (
+              <div className="update-note">
+                Файл обновления сверяется по SHA-256 из GitHub Release. При установке лаунчер
+                заменит ExboSwitch.exe и перезапустится.
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="update-status-card">
+            {status === 'checking' || busy ? (
+              <span className="spinner" aria-hidden="true" />
+            ) : (
+              <span className={`update-status-dot status-${status}`} aria-hidden="true">
+                {status === 'up-to-date' ? <Icon name="check" size={13} /> : <Icon name="info" size={13} />}
+              </span>
+            )}
+            <div className="update-status-text">
+              <div className="update-status-title">{updateStatusTitle(update)}</div>
+              <div className="update-status-sub">
+                {update.lastCheckedAt
+                  ? `Последняя проверка: ${formatCheckTime(update.lastCheckedAt)}`
+                  : 'Проверка выполняется при запуске и раз в сутки.'}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {error ? (
+          <div className="update-error" role="alert">
+            {error}
+          </div>
+        ) : null}
+      </Modal>
+
+      {confirmInstall ? (
+        <ConfirmDialog
+          title="Установить обновление?"
+          message={`ExboSwitch закроется, заменит ExboSwitch.exe версией ${update.latestVersion} и запустится заново.`}
+          confirmLabel="Установить"
+          cancelLabel="Отмена"
+          onConfirm={() => {
+            setConfirmInstall(false)
+            void install()
+          }}
+          onCancel={() => setConfirmInstall(false)}
+        />
+      ) : null}
+    </>
+  )
+}
+
+const ABOUT_LINKS: Array<{ kind: ExternalLinkKind; label: string; url: string }> = [
+  { kind: 'site', label: 'Сайт проекта', url: 'exbo.kolaars.ru' },
+  { kind: 'github', label: 'GitHub', url: 'github.com/Kolaars/exbo-switch' },
+  { kind: 'releases', label: 'Релизы', url: 'github.com/Kolaars/exbo-switch/releases' },
+  { kind: 'issues', label: 'Сообщить о проблеме', url: 'github.com/Kolaars/exbo-switch/issues' }
+]
+
+export function AboutModal({
+  version,
+  update,
+  onClose,
+  onOpenUpdate
+}: {
+  version: string
+  update: UpdateView
+  onClose: () => void
+  onOpenUpdate: () => void
+}): React.JSX.Element {
+  const mounted = useMounted()
+  const [checking, setChecking] = useState(false)
+  const [linkError, setLinkError] = useState('')
+  const checkingNow = checking || update.status === 'checking'
+  const hasUpdate = updateHasRelease(update)
+  const reportError = (message: string): void => {
+    if (mounted.current) setLinkError(message)
+  }
+
+  const check = async (): Promise<void> => {
+    if (checkingNow) return
+    setChecking(true)
+    setLinkError('')
+    try {
+      await window.exboswitch.checkForUpdates()
+    } catch (exc) {
+      reportError(errorText(exc))
+    } finally {
+      if (mounted.current) setChecking(false)
+    }
+  }
+
+  const detail =
+    linkError ||
+    update.error ||
+    (update.lastCheckedAt
+      ? `Последняя проверка: ${formatCheckTime(update.lastCheckedAt)}`
+      : 'Проверка обновлений ещё не выполнялась.')
+
+  return (
+    <Modal title="О программе" onClose={onClose} width={540} className="modal-about">
+      <div className="about-hero">
+        <img className="about-logo" src="icon.ico" alt="" draggable={false} />
+        <div className="about-hero-text">
+          <div className="about-name">EXBO SWITCH</div>
+          <div className="about-version">Версия {version} · portable · Windows 10/11 x64</div>
+        </div>
+      </div>
+
+      <p className="about-desc">
+        Быстрый лаунчер с несколькими аккаунтами для STALZONE. Официальный лаунчер и файлы игры не
+        изменяются.
+      </p>
+
+      <div className="about-links">
+        {ABOUT_LINKS.map((item) => (
+          <button
+            key={item.kind}
+            type="button"
+            className="about-link"
+            onClick={() => openExternal(item.kind, reportError)}
+          >
+            <span className="about-link-icon" aria-hidden="true">
+              <Icon name="external" size={13} />
+            </span>
+            <span className="about-link-text">
+              <span className="about-link-label">{item.label}</span>
+              <span className="about-link-url">{item.url}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+
+      <div className={`about-update${hasUpdate ? ' has-update' : ''}`}>
+        <div className="about-update-info">
+          <div className="about-update-title">{updateStatusTitle(update)}</div>
+          <div className="about-update-sub">{detail}</div>
+        </div>
+        <div className="about-update-actions">
+          {hasUpdate ? (
+            <button type="button" className="btn btn-accent btn-compact" onClick={onOpenUpdate}>
+              {update.status === 'ready' ? 'Установить' : 'Подробнее'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn btn-panel btn-compact"
+            disabled={checkingNow}
+            onClick={() => void check()}
+          >
+            {checkingNow ? (
+              <span className="spinner" aria-hidden="true" />
+            ) : (
+              <Icon name="refresh" size={12} />
+            )}
+            Проверить
+          </button>
+        </div>
+      </div>
+
+      <div className="about-legal">
+        © 2026 Kolaars · MIT License · Сборка не подписана кодом, поэтому Windows SmartScreen может
+        показать предупреждение.
+      </div>
+    </Modal>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
 const ENDPOINTS = ['https://launcher.stalcraft.net', 'https://launcher.stalcraftx.ru']
@@ -780,6 +1347,7 @@ interface SettingsForm {
   storm_region: string
   storm_enabled: boolean
   storm_notify: boolean
+  auto_check_updates: boolean
 }
 
 function initialForm(cfg: Config, installRoot: string): SettingsForm {
@@ -804,17 +1372,24 @@ function initialForm(cfg: Config, installRoot: string): SettingsForm {
     emission_notify: Boolean(cfg.emission_notify),
     storm_region: stormRegion,
     storm_enabled: Boolean(cfg.storm_enabled ?? true),
-    storm_notify: Boolean(cfg.storm_notify ?? true)
+    storm_notify: Boolean(cfg.storm_notify ?? true),
+    auto_check_updates: Boolean(cfg.auto_check_updates ?? true)
   }
 }
 
 export function SettingsModal({
   config,
   installRoot,
+  update: updateView,
+  onOpenUpdate,
+  onOpenAbout,
   onClose
 }: {
   config: Config
   installRoot: string
+  update: UpdateView
+  onOpenUpdate: () => void
+  onOpenAbout: () => void
   onClose: () => void
 }): React.JSX.Element {
   const mounted = useMounted()
@@ -825,6 +1400,12 @@ export function SettingsModal({
   const [saving, setSaving] = useState(false)
   const [hwidBusy, setHwidBusy] = useState(false)
   const [detecting, setDetecting] = useState(false)
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const updateBusy =
+    updateView.status === 'checking' ||
+    updateView.status === 'downloading' ||
+    updateView.status === 'installing'
+  const updateReady = updateHasRelease(updateView)
 
   const update = useCallback(<K extends keyof SettingsForm>(key: K, value: SettingsForm[K]): void => {
     setForm((prev) => ({ ...prev, [key]: value }))
@@ -892,6 +1473,29 @@ export function SettingsModal({
     }
   }
 
+  const checkUpdates = async (): Promise<void> => {
+    if (checkingUpdates || updateBusy) return
+    setCheckingUpdates(true)
+    setStatus({ text: 'Проверяю обновления…', color: P.YELLOW })
+    try {
+      const view = await window.exboswitch.checkForUpdates()
+      if (!mounted.current) return
+      if (view.status === 'available') {
+        setStatus({ text: `Доступно обновление ${view.latestVersion}.`, color: P.YELLOW })
+      } else if (view.status === 'up-to-date') {
+        setStatus({ text: `Установлена последняя версия ${view.currentVersion}.`, color: P.GREEN })
+      } else if (view.status === 'error') {
+        setStatus({ text: view.error || 'Не удалось проверить обновления.', color: P.RED })
+      } else {
+        setStatus({ text: updateStatusTitle(view), color: P.MUTED })
+      }
+    } catch (exc) {
+      if (mounted.current) setStatus({ text: errorText(exc), color: P.RED })
+    } finally {
+      if (mounted.current) setCheckingUpdates(false)
+    }
+  }
+
   const save = async (): Promise<void> => {
     if (saving) return
     setSaving(true)
@@ -911,7 +1515,8 @@ export function SettingsModal({
         emission_notify: form.emission_notify,
         storm_region: form.storm_region,
         storm_enabled: form.storm_enabled,
-        storm_notify: form.storm_notify
+        storm_notify: form.storm_notify,
+        auto_check_updates: form.auto_check_updates
       }
       await window.exboswitch.saveSettings(input)
       if (!mounted.current) return
@@ -1128,6 +1733,67 @@ export function SettingsModal({
             disabled={saving}
             onChange={(v) => update('storm_notify', v)}
             label="Уведомления Windows о начале и конце снежной бури"
+          />
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <div className="section-label">Обновления</div>
+        <div className="update-settings-row">
+          <div className="update-settings-info">
+            <div className="update-settings-title">{updateStatusTitle(updateView)}</div>
+            <div className="update-settings-sub">
+              {updateView.error
+                ? updateView.error
+                : updateView.lastCheckedAt
+                  ? `Проверено: ${formatCheckTime(updateView.lastCheckedAt)}`
+                  : `Установлена версия ${updateView.currentVersion}. Проверка выполняется при запуске и раз в сутки.`}
+            </div>
+          </div>
+          <div className="update-settings-actions">
+            {updateReady ? (
+              <button
+                type="button"
+                className="btn btn-accent btn-compact"
+                disabled={saving}
+                onClick={onOpenUpdate}
+              >
+                {updateView.status === 'downloading'
+                  ? 'Загрузка…'
+                  : updateView.status === 'ready'
+                    ? 'Установить обновление'
+                    : `Обновление ${updateView.latestVersion}`}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn btn-panel btn-compact"
+              disabled={saving || updateBusy || checkingUpdates}
+              onClick={() => void checkUpdates()}
+            >
+              {updateBusy || checkingUpdates ? (
+                <span className="spinner" aria-hidden="true" />
+              ) : (
+                <Icon name="refresh" size={12} />
+              )}
+              Проверить
+            </button>
+            <button
+              type="button"
+              className="btn btn-panel btn-compact"
+              disabled={saving}
+              onClick={onOpenAbout}
+            >
+              О программе
+            </button>
+          </div>
+        </div>
+        <div className="switch-group update-switch-group">
+          <Switch
+            checked={form.auto_check_updates}
+            disabled={saving}
+            onChange={(v) => update('auto_check_updates', v)}
+            label="Проверять обновления автоматически (при запуске и раз в сутки)"
           />
         </div>
       </div>

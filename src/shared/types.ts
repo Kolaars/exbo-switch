@@ -2,9 +2,45 @@
 
 export const APP_NAME = 'ExboSwitch'
 export const APP_DISPLAY_NAME = 'EXBO Switch'
-export const APP_VERSION = '1.0.0'
+export const APP_VERSION = '1.1.0'
 
 export type LogLevel = 'info' | 'ok' | 'warn' | 'error'
+
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'ready'
+  | 'installing'
+  | 'error'
+
+/** Current state of the GitHub Releases auto-updater (renderer-safe). */
+export interface UpdateView {
+  status: UpdateStatus
+  currentVersion: string
+  latestVersion: string
+  releaseName: string
+  releaseUrl: string
+  publishedAt: string
+  notes: string
+  assetName: string
+  assetSize: number
+  downloadedBytes: number
+  totalBytes: number
+  error: string
+  /** Unix time (ms) of the last successful check; 0 when never checked. */
+  lastCheckedAt: number
+  skipped: boolean
+  autoCheck: boolean
+  /** In-place replacement is supported (packaged portable build). */
+  installSupported: boolean
+  /** Release has ExboSwitch.exe with an https URL and SHA-256 digest. */
+  downloadAvailable: boolean
+}
+
+export type ExternalLinkKind = 'site' | 'github' | 'releases' | 'latest' | 'issues'
 
 export interface Config {
   game_root: string
@@ -29,6 +65,8 @@ export interface Config {
   storm_region: string
   storm_enabled: boolean
   storm_notify: boolean
+  auto_check_updates: boolean
+  skipped_update_version: string
 }
 
 /** Internal profile shape. Mirrors profiles.dat JSON field-for-field. */
@@ -159,6 +197,7 @@ export interface AppSnapshot {
   }
   endpointLabel: string
   storeError: string
+  update: UpdateView
 }
 
 export interface SteamAccountView extends SteamAccount {
@@ -204,6 +243,7 @@ export interface SettingsInput {
   storm_region: string
   storm_enabled: boolean
   storm_notify: boolean
+  auto_check_updates: boolean
 }
 
 export interface AddPasswordInput {
@@ -283,4 +323,10 @@ export interface ExboSwitchApi {
   recomputeHwid(): Promise<HwidResult>
   refreshEmission(): Promise<{ openSettings: boolean }>
   refreshStorm(): Promise<{ openSettings: boolean }>
+
+  checkForUpdates(): Promise<UpdateView>
+  downloadUpdate(): Promise<UpdateView>
+  installUpdate(): Promise<void>
+  skipUpdate(): Promise<UpdateView>
+  openLink(kind: ExternalLinkKind): Promise<void>
 }

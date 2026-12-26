@@ -6,9 +6,11 @@ import type {
   AppSnapshot,
   EditProfileInput,
   ExboSwitchApi,
+  ExternalLinkKind,
   IpcResult,
   SettingsInput,
-  ShortcutName
+  ShortcutName,
+  UpdateView
 } from '../shared/types'
 
 async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
@@ -62,7 +64,13 @@ const api: ExboSwitchApi = {
   detectGameFolder: () => invoke<string | null>('api:detectGameFolder'),
   recomputeHwid: () => invoke('api:recomputeHwid'),
   refreshEmission: () => invoke('api:refreshEmission'),
-  refreshStorm: () => invoke('api:refreshStorm')
+  refreshStorm: () => invoke('api:refreshStorm'),
+
+  checkForUpdates: () => invoke<UpdateView>('api:checkForUpdates'),
+  downloadUpdate: () => invoke<UpdateView>('api:downloadUpdate'),
+  installUpdate: () => invoke<void>('api:installUpdate'),
+  skipUpdate: () => invoke<UpdateView>('api:skipUpdate'),
+  openLink: (kind: ExternalLinkKind) => invoke<void>('api:openLink', kind)
 }
 
 contextBridge.exposeInMainWorld('exboswitch', api)

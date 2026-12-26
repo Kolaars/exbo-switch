@@ -24,6 +24,10 @@ export type IconName =
   | 'chevronDown'
   | 'zap'
   | 'trash'
+  | 'download'
+  | 'external'
+  | 'info'
+  | 'check'
 
 const ICON_PATHS: Record<IconName, React.ReactNode> = {
   play: <path d="M8 5.4v13.2a.6.6 0 0 0 .93.5l10.3-6.6a.6.6 0 0 0 0-1L8.93 4.9A.6.6 0 0 0 8 5.4Z" />,
@@ -70,7 +74,29 @@ const ICON_PATHS: Record<IconName, React.ReactNode> = {
       <path d="M6.2 6.5l.8 12.1a2 2 0 0 0 2 1.9h6a2 2 0 0 0 2-1.9l.8-12.1" />
       <path d="M10 10.8v5.8M14 10.8v5.8" />
     </>
-  )
+  ),
+  download: (
+    <>
+      <path d="M12 3.5v11.5" />
+      <path d="M7.2 10.2 12 15l4.8-4.8" />
+      <path d="M4 17.5v1.8A1.2 1.2 0 0 0 5.2 20.5h13.6A1.2 1.2 0 0 0 20 19.3v-1.8" />
+    </>
+  ),
+  external: (
+    <>
+      <path d="M14 4h6v6" />
+      <path d="M20 4l-8.8 8.8" />
+      <path d="M18 13.5V19a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5.5" />
+    </>
+  ),
+  info: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 11.2v5" />
+      <path d="M12 7.9h.01" />
+    </>
+  ),
+  check: <path d="M4.5 12.5 9.5 17.5 19.5 6.8" />
 }
 
 export function Icon({

@@ -2,7 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PALETTE as P } from '../src/shared/palette'
-import type { Config, ProfileView, SteamAccount } from '../src/shared/types'
+import { APP_VERSION } from '../src/shared/types'
+import type { Config, ProfileView, SteamAccount, UpdateView } from '../src/shared/types'
 
 const m = vi.hoisted(() => {
   const pending = (): Promise<never> => new Promise<never>(() => undefined)
@@ -35,6 +36,16 @@ const m = vi.hoisted(() => {
     pending,
     steam,
     api,
+    updater: {
+      constructor: vi.fn(),
+      check: vi.fn(),
+      download: vi.fn(),
+      install: vi.fn(),
+      dispose: vi.fn(),
+      setAutoCheck: vi.fn(),
+      setSkippedVersion: vi.fn(),
+      view: null as any
+    },
     fetchEmission: vi.fn(),
     fetchStorm: vi.fn(),
     toast: vi.fn(),
@@ -125,11 +136,66 @@ vi.mock('../src/main/store', async (importOriginal) => {
   }
 })
 
+vi.mock('../src/main/updater', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/updater')>()
+  class AutoUpdater {
+    constructor(options: any) {
+      m.updater.constructor(options)
+      m.updater.view = {
+        ...m.updater.view,
+        autoCheck: options?.autoCheck ?? m.updater.view.autoCheck,
+        installSupported: options?.installSupported ?? m.updater.view.installSupported
+      }
+    }
+
+    getView(): any {
+      return { ...m.updater.view }
+    }
+
+    setAutoCheck(enabled: boolean): void {
+      m.updater.setAutoCheck(enabled)
+      m.updater.view = { ...m.updater.view, autoCheck: Boolean(enabled) }
+    }
+
+    setSkippedVersion(version: string): void {
+      m.updater.setSkippedVersion(version)
+      m.updater.view = {
+        ...m.updater.view,
+        skipped: Boolean(version && version === m.updater.view.latestVersion)
+      }
+    }
+
+    async check(options?: any): Promise<any> {
+      const result = await m.updater.check(options)
+      if (result && typeof result === 'object') m.updater.view = result
+      return this.getView()
+    }
+
+    async download(): Promise<any> {
+      const result = await m.updater.download()
+      if (result && typeof result === 'object') m.updater.view = result
+      return this.getView()
+    }
+
+    async install(): Promise<any> {
+      await m.updater.install()
+      m.updater.view = { ...m.updater.view, status: 'installing' }
+      return this.getView()
+    }
+
+    dispose(): void {
+      m.updater.dispose()
+    }
+  }
+  return { ...actual, AutoUpdater }
+})
+
 import { AppController } from '../src/main/controller'
 import { ApiError, GameError } from '../src/main/errors'
 import { parsePayload } from '../src/main/emission'
 import { parseStatus } from '../src/main/storm'
 import { ProfileStore, newProfile } from '../src/main/store'
+import { emptyUpdateView } from '../src/main/updater'
 import {
   VALID_HWID,
   makeConfig,
@@ -162,6 +228,11 @@ function resetGroup(group: Record<string, any>): void {
 function resetMocks(): void {
   resetGroup(m.api)
   resetGroup(m.steam)
+  resetGroup(m.updater)
+  m.updater.view = emptyUpdateView(APP_VERSION)
+  m.updater.check.mockResolvedValue(undefined)
+  m.updater.download.mockResolvedValue(undefined)
+  m.updater.install.mockResolvedValue(undefined)
   m.fetchEmission.mockReset()
   m.fetchStorm.mockReset()
   m.toast.mockReset()
@@ -249,19 +320,39 @@ function seedProfiles(profiles: ReturnType<typeof makeProfile>[]): void {
   for (const profile of profiles) store.upsert(profile)
 }
 
-function startController(dialogOverrides: Partial<typeof dialogs> = {}): AppController {
+function startController(
+  dialogOverrides: Partial<typeof dialogs> = {},
+  options: { updateTarget?: { supported: boolean; targetExe: string } } = {}
+): AppController {
   dialogs = {
     confirm: vi.fn(async () => true),
     info: vi.fn(async () => undefined),
     error: vi.fn(async () => undefined),
     ...dialogOverrides
   }
-  const ctrl = new AppController(dialogs as any)
+  const ctrl = new AppController(dialogs as any, options)
   snapshots = []
   ctrl.setOnChange((snapshot) => snapshots.push(snapshot))
   ctrl.start()
   controller = ctrl
   return ctrl
+}
+
+function availableUpdate(overrides: Partial<UpdateView> = {}): UpdateView {
+  return {
+    ...emptyUpdateView(APP_VERSION),
+    status: 'available',
+    latestVersion: '1.2.0',
+    releaseName: 'EXBO Switch 1.2.0 — автообновление',
+    releaseUrl: 'https://github.com/Kolaars/exbo-switch/releases/tag/v1.2.0',
+    publishedAt: '2026-12-26T12:00:00Z',
+    notes: '## Что нового\n\n- Автообновление',
+    assetName: 'ExboSwitch.exe',
+    assetSize: 1024,
+    totalBytes: 1024,
+    downloadAvailable: true,
+    ...overrides
+  }
 }
 
 function steamAccount(overrides: Partial<SteamAccount> = {}): SteamAccount {
@@ -1697,6 +1788,233 @@ describe('AppController snowstorm watcher', () => {
       ).toBe(true)
     )
     expect(m.toast).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Auto-update integration
+// ---------------------------------------------------------------------------
+describe('AppController updates', () => {
+  it('creates the updater on start, runs a silent auto-check and forwards onChange/log', () => {
+    writeConfig({ auto_check_updates: true, skipped_update_version: '1.2.0' })
+    const ctrl = startController(
+      {},
+      { updateTarget: { supported: true, targetExe: 'E:\\Apps\\ExboSwitch.exe' } }
+    )
+    expect(m.updater.constructor).toHaveBeenCalledTimes(1)
+    const options = m.updater.constructor.mock.calls[0][0]
+    expect(options).toMatchObject({
+      currentVersion: APP_VERSION,
+      workDir: path.join(home, 'updates'),
+      autoCheck: true,
+      skippedVersion: '1.2.0',
+      installSupported: true,
+      targetExe: 'E:\\Apps\\ExboSwitch.exe'
+    })
+    expect(typeof options.onChange).toBe('function')
+    expect(typeof options.log).toBe('function')
+    expect(m.updater.check).toHaveBeenCalledWith({ silent: true })
+    expect(ctrl.getSnapshot().update).toMatchObject({
+      status: 'idle',
+      currentVersion: APP_VERSION,
+      autoCheck: true,
+      installSupported: true
+    })
+
+    m.updater.view = availableUpdate()
+    options.onChange()
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.update).toMatchObject({
+      status: 'available',
+      latestVersion: '1.2.0',
+      releaseName: 'EXBO Switch 1.2.0 — автообновление'
+    })
+    expect(snapshots[snapshots.length - 1].update.status).toBe('available')
+
+    options.log('Проверка журнала обновлений', 'warn')
+    expect(
+      ctrl
+        .getSnapshot()
+        .logs.some(
+          (entry: any) => entry.message === 'Проверка журнала обновлений' && entry.level === 'warn'
+        )
+    ).toBe(true)
+    expect(m.toast).not.toHaveBeenCalled()
+  })
+
+  it('respects auto_check_updates=false and keeps install support in the snapshot', () => {
+    writeConfig({ auto_check_updates: false })
+    const ctrl = startController()
+    expect(m.updater.constructor.mock.calls[0][0].autoCheck).toBe(false)
+    expect(m.updater.check).not.toHaveBeenCalled()
+    expect(ctrl.getSnapshot().update).toMatchObject({
+      status: 'idle',
+      autoCheck: false,
+      installSupported: false
+    })
+  })
+
+  it('manual check clears a skipped version, calls a non-silent check and updates the snapshot', async () => {
+    writeConfig({ auto_check_updates: false, skipped_update_version: '1.2.0' })
+    m.updater.view = availableUpdate({ skipped: true })
+    const ctrl = startController()
+    expect(ctrl.getSnapshot().update.skipped).toBe(true)
+
+    const checked = availableUpdate({ lastCheckedAt: 1_800_000_000_000 })
+    m.updater.check.mockResolvedValueOnce(checked)
+    const view = await ctrl.checkForUpdates()
+
+    expect(m.updater.setSkippedVersion).toHaveBeenCalledWith('')
+    expect(m.updater.check).toHaveBeenCalledWith({ silent: false })
+    expect(view).toEqual(checked)
+    expect(ctrl.getSnapshot().update.lastCheckedAt).toBe(1_800_000_000_000)
+    expect(ctrl.getSnapshot().update.skipped).toBe(false)
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(saved.skipped_update_version).toBe('')
+  })
+
+  it('does not touch skipped_update_version when a manual check has nothing to clear', async () => {
+    writeConfig({ auto_check_updates: false })
+    const ctrl = startController()
+    m.updater.check.mockResolvedValueOnce({
+      ...emptyUpdateView(APP_VERSION),
+      status: 'up-to-date',
+      latestVersion: APP_VERSION,
+      lastCheckedAt: 555
+    })
+    const view = await ctrl.checkForUpdates()
+    expect(view.status).toBe('up-to-date')
+    expect(m.updater.setSkippedVersion).not.toHaveBeenCalled()
+    expect(ctrl.getSnapshot().update.status).toBe('up-to-date')
+  })
+
+  it('persists the skipped version so the banner stays hidden', async () => {
+    writeConfig({ auto_check_updates: false })
+    m.updater.view = availableUpdate()
+    const ctrl = startController()
+    const view = await ctrl.skipUpdate()
+    expect(view.skipped).toBe(true)
+    expect(m.updater.setSkippedVersion).toHaveBeenCalledWith('1.2.0')
+    expect(ctrl.getSnapshot().update.skipped).toBe(true)
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(saved.skipped_update_version).toBe('1.2.0')
+    expect(
+      ctrl
+        .getSnapshot()
+        .logs.some((entry: any) =>
+          entry.message.includes('Уведомление об обновлении 1.2.0 скрыто')
+        )
+    ).toBe(true)
+  })
+
+  it('skipUpdate is a no-op when no update is available', async () => {
+    writeConfig({ auto_check_updates: false })
+    const ctrl = startController()
+    const view = await ctrl.skipUpdate()
+    expect(view.status).toBe('idle')
+    expect(m.updater.setSkippedVersion).not.toHaveBeenCalled()
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(saved.skipped_update_version).toBe('')
+  })
+
+  it('delegates download and install to the updater and updates the snapshot', async () => {
+    writeConfig({ auto_check_updates: false })
+    m.updater.view = availableUpdate()
+    const ctrl = startController()
+
+    const downloading = availableUpdate({
+      status: 'downloading',
+      downloadedBytes: 512,
+      totalBytes: 1024
+    })
+    m.updater.download.mockResolvedValueOnce(downloading)
+    const first = await ctrl.downloadUpdate()
+    expect(first.status).toBe('downloading')
+    expect(ctrl.getSnapshot().update).toMatchObject({
+      status: 'downloading',
+      downloadedBytes: 512
+    })
+
+    const ready = availableUpdate({ status: 'ready', downloadedBytes: 1024 })
+    m.updater.download.mockResolvedValueOnce(ready)
+    const second = await ctrl.downloadUpdate()
+    expect(second.status).toBe('ready')
+    expect(ctrl.getSnapshot().update.status).toBe('ready')
+
+    await ctrl.installUpdate()
+    expect(m.updater.install).toHaveBeenCalledTimes(1)
+    expect(ctrl.getSnapshot().update.status).toBe('installing')
+  })
+
+  it('propagates updater errors without clobbering the snapshot', async () => {
+    writeConfig({ auto_check_updates: false })
+    m.updater.view = availableUpdate({ error: 'Нет связи' })
+    const ctrl = startController()
+    m.updater.check.mockRejectedValueOnce(new Error('сбой проверки'))
+    m.updater.download.mockRejectedValueOnce(new Error('сбой загрузки'))
+    m.updater.install.mockRejectedValueOnce(new Error('сбой установки'))
+    await expect(ctrl.checkForUpdates()).rejects.toThrow('сбой проверки')
+    await expect(ctrl.downloadUpdate()).rejects.toThrow('сбой загрузки')
+    await expect(ctrl.installUpdate()).rejects.toThrow('сбой установки')
+    expect(ctrl.getSnapshot().update.status).toBe('available')
+    expect(ctrl.getSnapshot().update.error).toBe('Нет связи')
+  })
+
+  it('applies auto_check_updates in saveSettings and re-checks when enabled', async () => {
+    writeConfig({ auto_check_updates: false })
+    const ctrl = startController()
+    const base = ctrl.getSnapshot().config
+    expect(base.auto_check_updates).toBe(false)
+
+    await ctrl.saveSettings({ ...base, game_root: '', auto_check_updates: true } as any)
+    expect(m.updater.setAutoCheck).toHaveBeenCalledWith(true)
+    expect(m.updater.check).toHaveBeenCalledWith({ silent: true })
+    expect(ctrl.getSnapshot().config.auto_check_updates).toBe(true)
+    expect(ctrl.getSnapshot().update.autoCheck).toBe(true)
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).auto_check_updates).toBe(
+      true
+    )
+
+    m.updater.setAutoCheck.mockClear()
+    m.updater.check.mockClear()
+    await ctrl.saveSettings({
+      ...ctrl.getSnapshot().config,
+      game_root: '',
+      auto_check_updates: false
+    } as any)
+    expect(m.updater.setAutoCheck).toHaveBeenCalledWith(false)
+    expect(m.updater.check).not.toHaveBeenCalled()
+    expect(ctrl.getSnapshot().config.auto_check_updates).toBe(false)
+    expect(ctrl.getSnapshot().update.autoCheck).toBe(false)
+
+    // Saving an older payload without the field keeps the current setting.
+    m.updater.setAutoCheck.mockClear()
+    const before = { ...ctrl.getSnapshot().config } as any
+    delete before.auto_check_updates
+    before.game_root = ''
+    await ctrl.saveSettings(before)
+    expect(m.updater.setAutoCheck).not.toHaveBeenCalled()
+    expect(ctrl.getSnapshot().config.auto_check_updates).toBe(false)
+  })
+
+  it('whitelists external links and rejects unknown kinds', () => {
+    writeConfig({ auto_check_updates: false })
+    const ctrl = startController()
+    expect(ctrl.externalUrl('site')).toBe('https://exbo.kolaars.ru/')
+    expect(ctrl.externalUrl('github')).toBe('https://github.com/Kolaars/exbo-switch')
+    expect(ctrl.externalUrl('releases')).toBe('https://github.com/Kolaars/exbo-switch/releases')
+    expect(ctrl.externalUrl('latest')).toBe('https://github.com/Kolaars/exbo-switch/releases/latest')
+    expect(ctrl.externalUrl('issues')).toBe('https://github.com/Kolaars/exbo-switch/issues')
+    expect(() => ctrl.externalUrl('evil' as any)).toThrow('Неизвестная ссылка')
+    expect(() => ctrl.externalUrl('__proto__' as any)).toThrow('Неизвестная ссылка')
+    expect(() => ctrl.externalUrl('' as any)).toThrow('Неизвестная ссылка')
+  })
+
+  it('disposes the updater with the controller', () => {
+    writeConfig({ auto_check_updates: false })
+    const ctrl = startController()
+    ctrl.dispose()
+    expect(m.updater.dispose).toHaveBeenCalledTimes(1)
   })
 })
 
