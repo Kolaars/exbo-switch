@@ -20,10 +20,12 @@ import * as winreg from '../src/main/winreg'
 import { SteamError } from '../src/main/errors'
 import {
   STEAM_KEY,
+  STALZONE_STEAM_APP_ID,
   accountById,
   activeAccount,
   escapeVdf,
   dumpVdf,
+  launchViaSteam,
   loginusersFile,
   openSteam,
   parseVdf,
@@ -484,5 +486,42 @@ describe('switchAccount / prepareLogin / openSteam', () => {
     await openSteam((m) => logs.push(m))
     expect(logs).toEqual(['Steam запущен.'])
     expect(mockRunning).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('launchViaSteam', () => {
+  it('errors when Steam is not installed', async () => {
+    const spy = vi.spyOn(fs, 'statSync').mockImplementation(() => {
+      throw new Error('ENOENT')
+    })
+    try {
+      await expect(launchViaSteam()).rejects.toThrow('Steam не найден на этом компьютере.')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('starts Steam when needed and asks it to launch STALZONE', async () => {
+    const fixture = makeFixture()
+    useFixture(fixture)
+    mockRunning.mockReturnValueOnce(false).mockReturnValue(true)
+    const logs: string[] = []
+    await launchViaSteam(STALZONE_STEAM_APP_ID, (m) => logs.push(m))
+    expect(STALZONE_STEAM_APP_ID).toBe(1818450)
+    expect(mockRunning).toHaveBeenCalledTimes(2)
+    expect(logs).toEqual([
+      'Запускаю Steam…',
+      'Передаю Steam команду запуска STALZONE (appid 1818450)…'
+    ])
+  })
+
+  it('uses a running Steam without restarting it', async () => {
+    const fixture = makeFixture()
+    useFixture(fixture)
+    mockRunning.mockReturnValue(true)
+    const logs: string[] = []
+    await launchViaSteam(1234, (m) => logs.push(m))
+    expect(mockRunning).toHaveBeenCalledTimes(1)
+    expect(logs).toEqual(['Передаю Steam команду запуска STALZONE (appid 1234)…'])
   })
 })

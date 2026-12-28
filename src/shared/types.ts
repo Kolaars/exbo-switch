@@ -1,10 +1,16 @@
 /** Data contracts shared by the Electron main process, preload and renderer. */
+import type { CharacterStatView } from './stats'
+
+export type { CharacterStatView } from './stats'
 
 export const APP_NAME = 'ExboSwitch'
 export const APP_DISPLAY_NAME = 'EXBO Switch'
-export const APP_VERSION = '1.1.0'
+export const APP_VERSION = '1.2.0'
 
 export type LogLevel = 'info' | 'ok' | 'warn' | 'error'
+
+/** Which launch flow currently holds the busy flag. */
+export type BusyAction = '' | 'exbo' | 'steam'
 
 export type UpdateStatus =
   | 'idle'
@@ -153,6 +159,64 @@ export interface ChipView {
   ok: boolean
 }
 
+/** Clan information returned by GET /{region}/clan/{id}/info. */
+export interface StalzoneClanInfo {
+  id: string
+  name: string
+  tag: string
+  level: number | null
+  levelPoints: number | null
+  registrationTime: string
+  alliance: string
+  description: string
+  leader: string
+  memberCount: number | null
+}
+
+export interface ClanMemberView {
+  name: string
+  rank: string
+  joinTime: string
+}
+
+/** Embedded clan block of a character profile, optionally enriched. */
+export interface CharacterClanView extends StalzoneClanInfo {
+  memberRank: string
+  memberJoinTime: string
+  members: ClanMemberView[]
+  membersLoaded: boolean
+  membersError: string
+}
+
+export interface CharacterProfileView {
+  region: string
+  username: string
+  uuid: string
+  status: string
+  alliance: string
+  lastLogin: string
+  displayedAchievements: string[]
+  clan: CharacterClanView | null
+  stats: CharacterStatView[]
+  /** Non-fatal problems while loading clan details or member lists. */
+  warnings: string[]
+}
+
+/** One character owned by the user, from GET /{region}/characters. */
+export interface CharacterSummary {
+  id: string
+  uuid: string
+  name: string
+  clanName: string
+  clanTag: string
+  createdTime: string
+}
+
+export interface StalzoneCharactersResult {
+  region: string
+  characters: CharacterSummary[]
+}
+
 export interface LogEntry {
   id: number
   time: string
@@ -183,8 +247,10 @@ export interface AppSnapshot {
   profiles: ProfileView[]
   selectedLogin: string
   busy: boolean
+  busyAction: BusyAction
   runningPid: number | null
   runningLogin: string
+  runningViaSteam: boolean
   statusText: string
   statusColor: string
   logs: LogEntry[]
@@ -299,6 +365,7 @@ export interface ExboSwitchApi {
   refreshProfile(login: string): Promise<void>
   playSelected(): Promise<void>
   playProfile(login: string): Promise<void>
+  playViaSteam(login: string): Promise<void>
   stopGame(): Promise<void>
   importCurrentAccount(): Promise<void>
   clearLog(): Promise<void>
@@ -323,6 +390,8 @@ export interface ExboSwitchApi {
   recomputeHwid(): Promise<HwidResult>
   refreshEmission(): Promise<{ openSettings: boolean }>
   refreshStorm(): Promise<{ openSettings: boolean }>
+  getStalzoneCharacters(): Promise<StalzoneCharactersResult>
+  getStalzoneProfile(query: string): Promise<CharacterProfileView>
 
   checkForUpdates(): Promise<UpdateView>
   downloadUpdate(): Promise<UpdateView>

@@ -41,6 +41,7 @@ const api: ExboSwitchApi = {
   refreshProfile: (login) => invoke<void>('api:refreshProfile', login),
   playSelected: () => invoke<void>('api:playSelected'),
   playProfile: (login) => invoke<void>('api:playProfile', login),
+  playViaSteam: (login) => invoke<void>('api:playViaSteam', login),
   stopGame: () => invoke<void>('api:stopGame'),
   importCurrentAccount: () => invoke<void>('api:importCurrentAccount'),
   clearLog: () => invoke<void>('api:clearLog'),
@@ -65,6 +66,8 @@ const api: ExboSwitchApi = {
   recomputeHwid: () => invoke('api:recomputeHwid'),
   refreshEmission: () => invoke('api:refreshEmission'),
   refreshStorm: () => invoke('api:refreshStorm'),
+  getStalzoneCharacters: () => invoke('api:getStalzoneCharacters'),
+  getStalzoneProfile: (query: string) => invoke('api:getStalzoneProfile', query),
 
   checkForUpdates: () => invoke<UpdateView>('api:checkForUpdates'),
   downloadUpdate: () => invoke<UpdateView>('api:downloadUpdate'),

@@ -11,6 +11,9 @@ import type {
   AddPasswordInput,
   AddSessionInput,
   AppSnapshot,
+  BusyAction,
+  CharacterClanView,
+  CharacterProfileView,
   ChipView,
   Config,
   CurrentExboInfo,
@@ -24,6 +27,8 @@ import type {
   ProfileStatusView,
   ProfileView,
   SettingsInput,
+  StalzoneCharactersResult,
+  StalzoneClanInfo,
   SteamAccount,
   SteamAccountView,
   SteamChoice,
@@ -44,8 +49,10 @@ import {
   ApiError,
   AuthError,
   NetworkError,
+  StalzoneError,
   friendlyError
 } from './errors'
+import { isUuidLike } from '../shared/profile'
 import {
   GameInstall,
   bootstrapSha1,
@@ -86,6 +93,12 @@ import {
 import * as steam from './steam'
 import { ConfigStore, ProfileStore, StoreError, cloneProfile, newProfile, profileInitials, profileName, readCurrentExboAccount, utcNow } from './store'
 import { fetchEmission } from './emission'
+import {
+  fetchCharacterProfile,
+  fetchCharacters,
+  fetchClanInfo,
+  fetchClanMembers
+} from './stalzone'
 import { AutoUpdater, EXTERNAL_LINKS, emptyUpdateView } from './updater'
 import type { InstallTarget } from './updater'
 
@@ -94,6 +107,23 @@ const TRIM_UI_LOGS = 120
 const LOG_MAX_BYTES = 1_000_000
 const LOG_BACKUPS = 3
 const STORM_POLL_SECONDS = 30 * 60
+/** How long a Steam launch may take to spawn the game before we give up. */
+const STEAM_LAUNCH_GRACE_MS = 30_000
+
+const CLAN_RANK_ORDER: Record<string, number> = {
+  LEADER: 0,
+  COLONEL: 1,
+  OFFICER: 2,
+  SERGEANT: 3,
+  SOLDIER: 4,
+  FIGHTER: 4,
+  COMMONER: 5,
+  RECRUIT: 6
+}
+
+function clanMemberRankOrder(rank: string): number {
+  return CLAN_RANK_ORDER[String(rank || '').trim().toUpperCase()] ?? 99
+}
 
 export interface ControllerDialogs {
   confirm(title: string, message: string): Promise<boolean>
@@ -199,6 +229,7 @@ export class AppController {
 
   private closing = false
   private busy = false
+  private busyAction: BusyAction = ''
   private selectedLogin = ''
   private readonly sessionStatus = new Map<string, boolean | null>()
   private readonly checking = new Set<string>()
@@ -207,6 +238,8 @@ export class AppController {
   private readonly authCooldown = new Map<string, number>()
   private runningPid: number | null = null
   private runningLogin = ''
+  private runningViaSteam = false
+  private steamLaunchDeadline = 0
   private monitorAbort: AbortController | null = null
   private statusText = ''
   private statusColor: string = P.MUTED
@@ -502,7 +535,9 @@ export class AppController {
     let hint: string
     let hintColor: string
     if (running) {
-      hint = 'Игра уже запущена под этим аккаунтом.'
+      hint = this.runningViaSteam
+        ? 'Игра запущена через Steam.'
+        : 'Игра уже запущена под этим аккаунтом.'
       hintColor = P.GREEN
     } else if (this.checking.has(key)) {
       hint = 'Проверяю сохранённую сессию…'
@@ -609,8 +644,10 @@ export class AppController {
       profiles: profiles.map((profile) => this.profileToView(profile)),
       selectedLogin: this.selectedLogin,
       busy: this.busy,
+      busyAction: this.busyAction,
       runningPid: this.runningPid,
       runningLogin: this.runningLogin,
+      runningViaSteam: this.runningViaSteam,
       statusText: this.statusText,
       statusColor: this.statusColor,
       logs: [...this.logs],
@@ -714,6 +751,7 @@ export class AppController {
 
   private async autoImportCurrent(login: string, session: string): Promise<void> {
     this.busy = true
+    this.busyAction = ''
     this.pushSnapshot()
     let profile: Profile | null = null
     let failure: unknown = null
@@ -723,6 +761,7 @@ export class AppController {
       failure = exc
     }
     this.busy = false
+    this.busyAction = ''
     if (profile !== null) {
       if (!this.profiles.get(profile.login)) {
         this.profiles.upsert(profile)
@@ -1080,14 +1119,14 @@ export class AppController {
       }
       this.log('Закрываю запущенную игру перед сменой аккаунта…', 'warn')
       await killGameProcesses(install.root)
-      this.runningPid = null
-      this.runningLogin = ''
+      this.clearRunningState()
       this.pushSnapshot()
     }
 
     const steamTarget = await this.resolveSteamTarget(profile)
 
     this.busy = true
+    this.busyAction = 'exbo'
     this.setStatus(`Вхожу как ${profile.login}…`, P.YELLOW)
     this.selectProfileState(profile.login)
     this.log(`Подготавливаю ${profileName(profile)} (${profile.login})…`, 'info')
@@ -1152,11 +1191,14 @@ export class AppController {
       const proc = launchGame(install, args)
       this.runningPid = proc.pid
       this.runningLogin = updated.login
+      this.runningViaSteam = false
+      this.steamLaunchDeadline = 0
       this.startMonitor(install)
       this.setStatus(`Запускаю ${profileName(updated)}…`, P.YELLOW)
       this.finishBusy()
     } catch (exc) {
       this.busy = false
+      this.busyAction = ''
       this.rememberAuthError(profile.login, exc)
       const key = profile.login.toLowerCase()
       this.sessionStatus.set(key, exc instanceof AuthError ? false : null)
@@ -1170,9 +1212,162 @@ export class AppController {
     }
   }
 
+  /**
+   * Launch STALZONE through Steam under a Steam account (not an EXBO
+   * account). No EXBO API calls are made: the game is started by Steam and
+   * signs in with the Steam account itself.
+   */
+  async playViaSteam(login: string): Promise<void> {
+    if (this.busy) return
+    const profile = this.profiles.get(login)
+    if (!profile) throw new ApiError('Сначала выберите аккаунт')
+    if (!this.install || !this.install.isValid()) {
+      this.install = detectGame(this.cfg)
+    }
+    if (!this.install) {
+      await this.dialogs.error(
+        APP_DISPLAY_NAME,
+        'Папка игры STALZONE не найдена.\n\nОткройте «Настройки» и укажите папку, в которой есть bin_ru и assets.'
+      )
+      return
+    }
+    const install = this.install
+    const running = findGamePids(install.root)
+    if (running.length && !this.cfg.allow_multiple_instances) {
+      if (this.cfg.confirm_before_close) {
+        const ok = await this.dialogs.confirm(
+          APP_DISPLAY_NAME,
+          'Клиент STALZONE уже запущен. Закрыть его и запустить через Steam?'
+        )
+        if (!ok) return
+      }
+      this.log('Закрываю запущенную игру перед запуском через Steam…', 'warn')
+      await killGameProcesses(install.root)
+      this.clearRunningState()
+      this.pushSnapshot()
+    }
+
+    if (!steam.available()) {
+      const message =
+        'Steam не найден на этом компьютере.\n\nУстановите и запустите Steam, чтобы играть через Steam.'
+      this.log('Steam не найден на этом компьютере.', 'warn')
+      await this.dialogs.error(APP_DISPLAY_NAME, message)
+      return
+    }
+
+    let accounts: SteamAccount[]
+    let active: SteamAccount | null
+    try {
+      accounts = await steam.readAccounts()
+      active = accounts.length ? await steam.activeAccount(accounts) : null
+    } catch (exc) {
+      const message = `Не удалось прочитать аккаунты Steam.\n\n${friendlyError(exc)}`
+      this.log(`Steam: ${friendlyError(exc)}`, 'warn')
+      await this.dialogs.error(APP_DISPLAY_NAME, message)
+      return
+    }
+
+    let target: SteamAccount | null
+    if (profile.steam_id) {
+      target = steam.accountById(profile.steam_id, accounts) ?? null
+      if (target === null) {
+        const message =
+          'Привязанный Steam-аккаунт больше не сохранён в Steam. Привяжите его заново или отвяжите в окне «Steam-аккаунты».'
+        this.log(`Steam: ${message}`, 'warn')
+        await this.dialogs.error(APP_DISPLAY_NAME, message)
+        return
+      }
+    } else {
+      target = active
+      if (target === null) {
+        const message =
+          'Steam не запущен или вход в Steam не выполнен.\n\nОткройте «Steam-аккаунты», войдите в Steam или привяжите Steam-аккаунт к профилю.'
+        this.log(`Steam: ${message}`, 'warn')
+        await this.dialogs.error(APP_DISPLAY_NAME, message)
+        return
+      }
+    }
+
+    const steamRunning = steam.isRunning()
+    const sameAccount = active !== null && active.steamid === target.steamid
+    let switchId = ''
+    if (!steamRunning || !sameAccount) {
+      if (steamRunning) {
+        const appid = steam.runningAppId()
+        const extra = appid
+          ? `\n\nЗапущена игра Steam (appid ${appid}); она будет закрыта.`
+          : ''
+        if (!this.cfg.auto_switch_steam || appid) {
+          const ok = await this.dialogs.confirm(
+            APP_DISPLAY_NAME,
+            `Переключить Steam на аккаунт ${steam.steamAccountLabel(target)}?\n\nSteam будет перезапущен.${extra}`
+          )
+          if (!ok) {
+            this.log('Запуск через Steam отменён: смена Steam-аккаунта отклонена.', 'warn')
+            return
+          }
+        }
+      }
+      switchId = target.steamid
+    }
+
+    this.busy = true
+    this.busyAction = 'steam'
+    this.setStatus(`Запускаю ${profileName(profile)} через Steam…`, P.YELLOW)
+    this.selectProfileState(profile.login)
+    this.log(
+      `Запускаю STALZONE через Steam: ${profileName(profile)} (${profile.login})…`,
+      'info'
+    )
+
+    try {
+      if (switchId) {
+        this.log('Steam: переключаю аккаунт…', 'info')
+        await steam.switchAccount(switchId, (message) =>
+          this.log('Steam: ' + message, 'info')
+        )
+      } else {
+        this.log(`Steam: используется ${steam.steamAccountLabel(target)}.`, 'info')
+      }
+      const updated = cloneProfile(profile)
+      updated.last_used = utcNow()
+      this.profiles.upsert(updated)
+      this.cfgStore.update({ last_profile: updated.login })
+      this.cfg = this.cfgStore.config
+      await steam.launchViaSteam(steam.STALZONE_STEAM_APP_ID, (message) =>
+        this.log('Steam: ' + message, 'info')
+      )
+      this.runningPid = null
+      this.runningLogin = updated.login
+      this.runningViaSteam = true
+      this.steamLaunchDeadline = Date.now() + STEAM_LAUNCH_GRACE_MS
+      this.startMonitor(install)
+      this.setStatus(`Запускаю ${profileName(updated)} через Steam…`, P.YELLOW)
+      this.log('STALZONE запускается через Steam. Вход EXBO не требуется.', 'ok')
+      void this.updateSteamChip()
+      this.finishBusy()
+    } catch (exc) {
+      this.busy = false
+      this.busyAction = ''
+      const message = friendlyError(exc)
+      this.pushSnapshot()
+      this.log(`Не удалось запустить игру через Steam: ${message}`, 'error')
+      this.setStatus('Не удалось запустить игру через Steam', P.RED)
+      await this.dialogs.error(APP_DISPLAY_NAME, message)
+    }
+  }
+
   private finishBusy(): void {
     this.busy = false
+    this.busyAction = ''
     this.pushSnapshot()
+  }
+
+  private clearRunningState(): void {
+    this.runningPid = null
+    this.runningLogin = ''
+    this.runningViaSteam = false
+    this.steamLaunchDeadline = 0
   }
 
   private async resolveSteamTarget(profile: Profile): Promise<string> {
@@ -1248,8 +1443,7 @@ export class AppController {
     } else {
       this.log('Запущенный процесс STALZONE не найден.', 'info')
     }
-    this.runningPid = null
-    this.runningLogin = ''
+    this.clearRunningState()
     if (this.monitorAbort) {
       this.monitorAbort.abort()
       this.monitorAbort = null
@@ -1269,18 +1463,33 @@ export class AppController {
         if (pids.length) {
           if (!this.runningPid) {
             this.runningPid = pids[0]
+            this.steamLaunchDeadline = 0
             this.log(`STALZONE запущен (PID ${pids[0]}).`, 'ok')
+            const who = this.runningLogin ? ` (${this.runningLogin})` : ''
             this.setStatus(
-              `Игра запущена${this.runningLogin ? ' под ' + this.runningLogin : ''}`,
+              this.runningViaSteam
+                ? `Игра запущена через Steam${who}`
+                : `Игра запущена${this.runningLogin ? ' под ' + this.runningLogin : ''}`,
               P.GREEN
             )
           }
         } else if (this.runningPid) {
-          this.runningPid = null
           const was = this.runningLogin
-          this.runningLogin = ''
+          this.clearRunningState()
           this.log(`STALZONE закрыт${was ? ' (был ' + was + ')' : ''}.`, 'info')
           this.setStatus('Игра закрыта', P.MUTED)
+        } else if (
+          this.runningViaSteam &&
+          this.steamLaunchDeadline > 0 &&
+          Date.now() > this.steamLaunchDeadline
+        ) {
+          const was = this.runningLogin
+          this.clearRunningState()
+          this.log(
+            `STALZONE не появился после запуска через Steam${was ? ' (' + was + ')' : ''}.`,
+            'warn'
+          )
+          this.setStatus('Игра не запустилась через Steam', P.RED)
         }
       }
     } catch {
@@ -1751,6 +1960,143 @@ export class AppController {
     if (!enabled) return { openSettings: true }
     this.stormWaiter?.wake()
     return { openSettings: false }
+  }
+
+  // ------------------------------------------------------------------
+  // STALZONE profile (official eapi.stalzone.net API)
+  // ------------------------------------------------------------------
+  private stalzoneSettings(): { token: string; region: string } {
+    const cfg = this.cfg
+    return {
+      token: String(cfg.stalzone_token || '').trim(),
+      region: String(cfg.emission_region || 'ru').trim().toLowerCase() || 'ru'
+    }
+  }
+
+  private requireStalzoneToken(token: string): string {
+    if (!token) {
+      throw new StalzoneError('Не указан токен API STALZONE. Укажите его в настройках.', {
+        code: 'token'
+      })
+    }
+    return token
+  }
+
+  private mergeClanInfo(base: CharacterClanView, info: StalzoneClanInfo): CharacterClanView {
+    return {
+      ...base,
+      id: info.id || base.id,
+      name: info.name || base.name,
+      tag: info.tag || base.tag,
+      level: info.level ?? base.level,
+      levelPoints: info.levelPoints ?? base.levelPoints,
+      registrationTime: info.registrationTime || base.registrationTime,
+      alliance: info.alliance || base.alliance,
+      description: info.description || base.description,
+      leader: info.leader || base.leader,
+      memberCount: info.memberCount ?? base.memberCount
+    }
+  }
+
+  async getStalzoneCharacters(): Promise<StalzoneCharactersResult> {
+    const { token, region } = this.stalzoneSettings()
+    this.requireStalzoneToken(token)
+    try {
+      const characters = await fetchCharacters(token, region)
+      return { region, characters }
+    } catch (exc) {
+      this.log(`Не удалось загрузить список персонажей STALZONE: ${friendlyError(exc)}`, 'warn')
+      throw exc
+    }
+  }
+
+  async getStalzoneProfile(query: string): Promise<CharacterProfileView> {
+    const cleaned = String(query || '').trim()
+    if (!cleaned) {
+      throw new StalzoneError('Укажите имя персонажа или UUID.', { code: 'bad-request' })
+    }
+    const { token, region } = this.stalzoneSettings()
+    this.requireStalzoneToken(token)
+
+    const uuidQuery = isUuidLike(cleaned)
+    let resolvedUuid = ''
+    if (!uuidQuery) {
+      // /characters uses UserAuth and gives the UUID of the user's own
+      // characters; by-uuid lookup works more reliably than by-name.
+      try {
+        const characters = await fetchCharacters(token, region)
+        const needle = cleaned.toLowerCase()
+        const match = characters.find(
+          (item) =>
+            item.name.toLowerCase() === needle ||
+            item.uuid.toLowerCase() === needle ||
+            item.id.toLowerCase() === needle
+        )
+        resolvedUuid = (() => {
+          const candidate = match?.uuid || match?.id || ''
+          return isUuidLike(candidate) ? candidate : ''
+        })()
+      } catch {
+        // The list endpoint needs a UserAuth token; fall back to by-name.
+      }
+    }
+
+    let profile: CharacterProfileView
+    try {
+      if (uuidQuery) {
+        profile = await fetchCharacterProfile(token, region, { uuid: cleaned })
+      } else if (resolvedUuid) {
+        try {
+          profile = await fetchCharacterProfile(token, region, { uuid: resolvedUuid })
+        } catch (exc) {
+          if (exc instanceof StalzoneError && (exc.code === 'not-found' || exc.code === 'empty')) {
+            profile = await fetchCharacterProfile(token, region, { name: cleaned })
+          } else {
+            throw exc
+          }
+        }
+      } else {
+        profile = await fetchCharacterProfile(token, region, { name: cleaned })
+      }
+    } catch (exc) {
+      this.log(`Не удалось загрузить профиль STALZONE: ${friendlyError(exc)}`, 'warn')
+      throw exc
+    }
+
+    const warnings: string[] = []
+    if (profile.clan) {
+      let clan: CharacterClanView = { ...profile.clan }
+      if (clan.id) {
+        try {
+          const info = await fetchClanInfo(token, region, clan.id)
+          clan = this.mergeClanInfo(clan, info)
+        } catch (exc) {
+          warnings.push(`Не удалось обновить данные клана: ${friendlyError(exc)}`)
+        }
+        try {
+          const members = await fetchClanMembers(token, region, clan.id)
+          clan.members = members
+            .slice()
+            .sort(
+              (a, b) =>
+                clanMemberRankOrder(a.rank) - clanMemberRankOrder(b.rank) ||
+                a.name.localeCompare(b.name, 'ru')
+            )
+          clan.membersLoaded = true
+          clan.membersError = ''
+        } catch (exc) {
+          clan.membersError = friendlyError(exc)
+          warnings.push(`Список участников клана недоступен: ${clan.membersError}`)
+        }
+      }
+      profile = { ...profile, clan }
+    }
+    profile = { ...profile, warnings }
+    this.log(
+      `Профиль STALZONE загружен: ${profile.username || 'персонаж'} (${region.toUpperCase()}).`,
+      'ok'
+    )
+    return profile
   }
 
   // ------------------------------------------------------------------

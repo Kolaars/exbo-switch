@@ -19,6 +19,7 @@ import {
   SteamModal,
   UpdateModal
 } from './components/Modals'
+import { ProfileModal } from './components/ProfileModal'
 import { Icon, TooltipProvider } from './components/ui'
 import heroArt from './assets/hero_art.jpg'
 
@@ -27,6 +28,7 @@ type ModalState =
   | { kind: 'edit'; login: string }
   | { kind: 'help' }
   | { kind: 'steam' }
+  | { kind: 'profile' }
   | { kind: 'settings' }
   | { kind: 'update' }
   | { kind: 'about' }
@@ -50,14 +52,18 @@ function ContextMenu({
   menu,
   busy,
   onPlay,
+  onPlaySteam,
   onRefresh,
+  onProfile,
   onEdit,
   onClose
 }: {
   menu: MenuState
   busy: boolean
   onPlay: () => void
+  onPlaySteam: () => void
   onRefresh: () => void
+  onProfile: () => void
   onEdit: () => void
   onClose: () => void
 }): React.JSX.Element {
@@ -114,12 +120,30 @@ function ContextMenu({
         className="context-item"
         role="menuitem"
         disabled={busy}
+        onClick={onPlaySteam}
+      >
+        <span className="context-icon" aria-hidden="true">
+          <Icon name="steam" size={14} />
+        </span>
+        Играть через Steam
+      </button>
+      <button
+        type="button"
+        className="context-item"
+        role="menuitem"
+        disabled={busy}
         onClick={onRefresh}
       >
         <span className="context-icon" aria-hidden="true">
           <Icon name="refresh" size={14} />
         </span>
         Обновить сессию
+      </button>
+      <button type="button" className="context-item" role="menuitem" onClick={onProfile}>
+        <span className="context-icon" aria-hidden="true">
+          <Icon name="user" size={14} />
+        </span>
+        Профиль персонажа
       </button>
       <div className="context-sep" />
       <button type="button" className="context-item" role="menuitem" onClick={onEdit}>
@@ -271,6 +295,22 @@ export default function App(): React.JSX.Element {
     [notifyError]
   )
 
+  const handlePlaySteamSelected = useCallback(() => {
+    const snap = snapshotRef.current
+    if (!snap || snap.busy || !snap.selectedLogin) return
+    void window.exboswitch.playViaSteam(snap.selectedLogin).catch(notifyError)
+  }, [notifyError])
+
+  const handlePlaySteamProfile = useCallback(
+    (login: string) => {
+      setMenu(null)
+      const snap = snapshotRef.current
+      if (!snap || snap.busy) return
+      void window.exboswitch.playViaSteam(login).catch(notifyError)
+    },
+    [notifyError]
+  )
+
   const handleRefreshProfile = useCallback(
     (login: string) => {
       setMenu(null)
@@ -285,6 +325,11 @@ export default function App(): React.JSX.Element {
   const handleEdit = useCallback((login: string) => {
     setMenu(null)
     setModal({ kind: 'edit', login })
+  }, [])
+
+  const handleOpenProfile = useCallback(() => {
+    setMenu(null)
+    setModal({ kind: 'profile' })
   }, [])
 
   const handleAdd = useCallback(() => setModal({ kind: 'add' }), [])
@@ -373,15 +418,18 @@ export default function App(): React.JSX.Element {
               />
               <Wordmark />
               <div className="hero-grow" />
-              <DetailCard profile={selectedProfile} />
+              <DetailCard profile={selectedProfile} onProfile={handleOpenProfile} />
               <div className="deck">
                 <div className="deck-left">
                   <ActionDeck
                     profile={selectedProfile}
                     busy={snapshot.busy}
+                    busyAction={snapshot.busyAction}
                     installReady={snapshot.install !== null}
-                    running={snapshot.runningPid !== null}
+                    running={snapshot.runningPid !== null || snapshot.runningViaSteam}
+                    runningViaSteam={snapshot.runningViaSteam}
                     onPlay={handlePlaySelected}
+                    onPlaySteam={handlePlaySteamSelected}
                     onRefresh={handleRefreshSelected}
                     onStop={handleStop}
                   />
@@ -399,7 +447,9 @@ export default function App(): React.JSX.Element {
             menu={menu}
             busy={snapshot.busy}
             onPlay={() => handlePlayProfile(menu.login)}
+            onPlaySteam={() => handlePlaySteamProfile(menu.login)}
             onRefresh={() => handleRefreshProfile(menu.login)}
+            onProfile={handleOpenProfile}
             onEdit={() => handleEdit(menu.login)}
             onClose={closeMenu}
           />
@@ -414,6 +464,13 @@ export default function App(): React.JSX.Element {
         {modal?.kind === 'help' ? <HelpModal onClose={closeModal} /> : null}
         {modal?.kind === 'steam' ? (
           <SteamModal selectedProfile={selectedProfile} onClose={closeModal} />
+        ) : null}
+        {modal?.kind === 'profile' ? (
+          <ProfileModal
+            config={snapshot.config}
+            onClose={closeModal}
+            onOpenSettings={() => setModal({ kind: 'settings' })}
+          />
         ) : null}
         {modal?.kind === 'settings' ? (
           <SettingsModal

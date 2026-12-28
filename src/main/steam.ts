@@ -17,6 +17,7 @@ import {
 export { SteamError }
 
 export const STEAM_KEY = 'Software\\Valve\\Steam'
+export const STALZONE_STEAM_APP_ID = 1818450
 
 type VdfObject = { [key: string]: VdfValue }
 type VdfValue = string | VdfObject
@@ -528,6 +529,35 @@ export async function prepareLogin(
   clearAutoLogin()
   log('Открываю Steam на экране входа…')
   await startSteam(exe)
+}
+
+/** Ask Steam to launch STALZONE under the account Steam is signed in with. */
+export async function launchViaSteam(
+  appId: number = STALZONE_STEAM_APP_ID,
+  log: (message: string) => void = () => undefined
+): Promise<void> {
+  const exe = steamExe()
+  if (exe === null) throw new SteamError('Steam не найден на этом компьютере.')
+  if (!isRunning()) {
+    log('Запускаю Steam…')
+    await startSteam(exe)
+  }
+  try {
+    const child = withCleanDllSearch(() =>
+      spawn(exe, ['-applaunch', String(appId)], {
+        cwd: path.dirname(exe),
+        stdio: 'ignore',
+        windowsHide: false,
+        detached: false
+      })
+    )
+    child.on('error', () => undefined)
+    child.unref()
+  } catch (exc) {
+    const message = exc instanceof Error ? exc.message : String(exc)
+    throw new SteamError(`Не удалось запустить игру через Steam: ${message}`)
+  }
+  log(`Передаю Steam команду запуска STALZONE (appid ${appId})…`)
 }
 
 /** Start Steam or bring its main window up. */

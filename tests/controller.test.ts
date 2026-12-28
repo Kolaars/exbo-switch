@@ -8,6 +8,7 @@ import type { Config, ProfileView, SteamAccount, UpdateView } from '../src/share
 const m = vi.hoisted(() => {
   const pending = (): Promise<never> => new Promise<never>(() => undefined)
   const steam = {
+    STALZONE_STEAM_APP_ID: 1818450,
     available: vi.fn(() => false),
     readAccounts: vi.fn(async (): Promise<any[]> => []),
     sortedAccounts: vi.fn((accounts: any[]) => [...accounts]),
@@ -21,6 +22,7 @@ const m = vi.hoisted(() => {
     isRunning: vi.fn(() => false),
     runningAppId: vi.fn(() => 0),
     switchAccount: vi.fn(async () => undefined),
+    launchViaSteam: vi.fn(async () => undefined),
     prepareLogin: vi.fn(async () => undefined),
     openSteam: vi.fn(async () => undefined)
   }
@@ -48,6 +50,10 @@ const m = vi.hoisted(() => {
     },
     fetchEmission: vi.fn(),
     fetchStorm: vi.fn(),
+    fetchCharacters: vi.fn(),
+    fetchCharacterProfile: vi.fn(),
+    fetchClanInfo: vi.fn(),
+    fetchClanMembers: vi.fn(),
     toast: vi.fn(),
     detectGame: vi.fn(),
     buildLaunchArgs: vi.fn(),
@@ -97,6 +103,17 @@ vi.mock('../src/main/emission', async (importOriginal) => {
 vi.mock('../src/main/storm', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/storm')>()
   return { ...actual, fetchStorm: (...args: any[]) => m.fetchStorm(...args) }
+})
+
+vi.mock('../src/main/stalzone', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/stalzone')>()
+  return {
+    ...actual,
+    fetchCharacters: (...args: any[]) => m.fetchCharacters(...args),
+    fetchCharacterProfile: (...args: any[]) => m.fetchCharacterProfile(...args),
+    fetchClanInfo: (...args: any[]) => m.fetchClanInfo(...args),
+    fetchClanMembers: (...args: any[]) => m.fetchClanMembers(...args)
+  }
 })
 
 vi.mock('../src/main/notify', () => ({
@@ -191,7 +208,7 @@ vi.mock('../src/main/updater', async (importOriginal) => {
 })
 
 import { AppController } from '../src/main/controller'
-import { ApiError, GameError } from '../src/main/errors'
+import { ApiError, GameError, StalzoneError } from '../src/main/errors'
 import { parsePayload } from '../src/main/emission'
 import { parseStatus } from '../src/main/storm'
 import { ProfileStore, newProfile } from '../src/main/store'
@@ -235,6 +252,10 @@ function resetMocks(): void {
   m.updater.install.mockResolvedValue(undefined)
   m.fetchEmission.mockReset()
   m.fetchStorm.mockReset()
+  m.fetchCharacters.mockReset()
+  m.fetchCharacterProfile.mockReset()
+  m.fetchClanInfo.mockReset()
+  m.fetchClanMembers.mockReset()
   m.toast.mockReset()
   m.detectGame.mockReset()
   m.buildLaunchArgs.mockReset()
@@ -273,6 +294,7 @@ function resetMocks(): void {
   })
   m.fetchEmission.mockImplementation(m.pending)
   m.fetchStorm.mockImplementation(m.pending)
+  m.fetchCharacters.mockResolvedValue([])
   m.toast.mockResolvedValue(true)
   m.detectGame.mockReturnValue(null)
   m.buildLaunchArgs.mockReturnValue(['C:\\Game\\stalzonew.exe', '--session', 'game-session'])
@@ -307,6 +329,7 @@ function resetMocks(): void {
   m.steam.isRunning.mockReturnValue(false)
   m.steam.runningAppId.mockReturnValue(0)
   m.steam.switchAccount.mockResolvedValue(undefined)
+  m.steam.launchViaSteam.mockResolvedValue(undefined)
   m.steam.prepareLogin.mockResolvedValue(undefined)
   m.steam.openSteam.mockResolvedValue(undefined)
 }
@@ -1064,9 +1087,10 @@ describe('AppController play flow', () => {
     const stored = new ProfileStore().get('alpha')
     expect(stored).toMatchObject({
       session: 'refreshed-session',
-      display_login: 'Alpha Pro',
-      last_used: expect.stringMatching(/^2026-12-26T\d{2}:\d{2}:\d{2}\+00:00$/)
+      display_login: 'Alpha Pro'
     })
+    expect(stored?.last_used).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$/)
+    expect(Math.abs(Date.parse(stored?.last_used ?? '') - Date.now())).toBeLessThan(5 * 60 * 1000)
     expect(JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).last_profile).toBe(
       'alpha'
     )
@@ -1074,7 +1098,9 @@ describe('AppController play flow', () => {
     const snapshot = ctrl.getSnapshot()
     expect(snapshot.runningPid).toBe(4242)
     expect(snapshot.runningLogin).toBe('alpha')
+    expect(snapshot.runningViaSteam).toBe(false)
     expect(snapshot.busy).toBe(false)
+    expect(snapshot.busyAction).toBe('')
     expect(snapshot.statusText).toBe('Запускаю Alpha Pro…')
     expect(snapshot.statusColor).toBe(P.YELLOW)
     expect(snapshot.profiles[0]).toMatchObject({
@@ -1245,6 +1271,254 @@ describe('AppController play flow', () => {
     expect(snapshot.logs.some((l: any) => l.message === 'Запущенный процесс STALZONE не найден.')).toBe(
       true
     )
+  })
+
+  it('launches STALZONE through Steam under the active Steam account without EXBO auth', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha', { display_login: 'Alpha' })])
+    const account = steamAccount()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    m.steam.activeAccount.mockResolvedValue(account)
+    m.steam.isRunning.mockReturnValue(true)
+    const ctrl = startController()
+    await ctrl.playViaSteam('alpha')
+
+    expect(m.steam.launchViaSteam).toHaveBeenCalledWith(1818450, expect.any(Function))
+    expect(m.steam.switchAccount).not.toHaveBeenCalled()
+    expect(m.api.authenticate).not.toHaveBeenCalled()
+    expect(m.api.joinGame).not.toHaveBeenCalled()
+    expect(m.api.getServer).not.toHaveBeenCalled()
+    expect(m.buildLaunchArgs).not.toHaveBeenCalled()
+    expect(m.launchGame).not.toHaveBeenCalled()
+
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.busy).toBe(false)
+    expect(snapshot.busyAction).toBe('')
+    expect(snapshot.runningPid).toBeNull()
+    expect(snapshot.runningLogin).toBe('alpha')
+    expect(snapshot.runningViaSteam).toBe(true)
+    expect(snapshot.statusText).toBe('Запускаю Alpha через Steam…')
+    expect(snapshot.statusColor).toBe(P.YELLOW)
+    expect(snapshot.profiles[0]).toMatchObject({
+      running: true,
+      hint: 'Игра запущена через Steam.',
+      hintColor: P.GREEN
+    })
+    expect(new ProfileStore().get('alpha')?.last_used).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+    expect(m.monitorClientLog).toHaveBeenCalledWith(
+      path.join(home, 'game'),
+      expect.any(Function),
+      expect.any(AbortSignal),
+      100
+    )
+    const messages = snapshot.logs.map((entry: any) => entry.message)
+    expect(messages).toContain('Steam: используется Demo Persona (demo_steam).')
+    expect(messages).toContain('STALZONE запускается через Steam. Вход EXBO не требуется.')
+  })
+
+  it('validates the profile, Steam availability and active account before launching via Steam', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha')])
+    const ctrl = startController()
+    await expect(ctrl.playViaSteam('nobody')).rejects.toThrow('Сначала выберите аккаунт')
+    await ctrl.playViaSteam('alpha')
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Steam не найден на этом компьютере')
+    )
+    expect(m.steam.launchViaSteam).not.toHaveBeenCalled()
+
+    dialogs.error.mockClear()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([])
+    await ctrl.playViaSteam('alpha')
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Steam не запущен или вход в Steam не выполнен')
+    )
+    expect(m.steam.launchViaSteam).not.toHaveBeenCalled()
+  })
+
+  it('asks before switching Steam for a linked account and aborts when declined', async () => {
+    readyToPlay()
+    const bound = steamAccount({
+      steamid: '76561198000000009',
+      account_name: 'bound',
+      persona_name: 'Bound Persona'
+    })
+    const other = steamAccount()
+    seedProfiles([makeProfile('alpha', { steam_id: bound.steamid })])
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([other, bound])
+    m.steam.isRunning.mockReturnValue(true)
+    m.steam.activeAccount.mockResolvedValue(other)
+    const confirm = vi.fn(async () => false)
+    const ctrl = startController({ confirm })
+    await ctrl.playViaSteam('alpha')
+    expect(confirm).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Переключить Steam на аккаунт Bound Persona (bound)?')
+    )
+    expect(m.steam.switchAccount).not.toHaveBeenCalled()
+    expect(m.steam.launchViaSteam).not.toHaveBeenCalled()
+    expect(
+      ctrl
+        .getSnapshot()
+        .logs.some(
+          (l: any) => l.message === 'Запуск через Steam отменён: смена Steam-аккаунта отклонена.'
+        )
+    ).toBe(true)
+  })
+
+  it('switches Steam to the linked account and starts a closed Steam before launching', async () => {
+    readyToPlay()
+    const bound = steamAccount({
+      steamid: '76561198000000009',
+      account_name: 'bound',
+      persona_name: ''
+    })
+    seedProfiles([makeProfile('alpha', { steam_id: bound.steamid, steam_account: 'bound' })])
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([bound])
+    m.steam.activeAccount.mockResolvedValue(bound)
+    m.steam.isRunning.mockReturnValue(false)
+    const confirm = vi.fn(async () => false)
+    const ctrl = startController({ confirm })
+    await ctrl.playViaSteam('alpha')
+    expect(confirm).not.toHaveBeenCalled()
+    expect(m.steam.switchAccount).toHaveBeenCalledWith(bound.steamid, expect.any(Function))
+    expect(m.steam.launchViaSteam).toHaveBeenCalledWith(1818450, expect.any(Function))
+  })
+
+  it('stops with a hint when the linked Steam account is no longer saved', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha', { steam_id: 'gone' })])
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([steamAccount()])
+    m.steam.isRunning.mockReturnValue(true)
+    const ctrl = startController()
+    await ctrl.playViaSteam('alpha')
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Привязанный Steam-аккаунт больше не сохранён в Steam')
+    )
+    expect(m.steam.launchViaSteam).not.toHaveBeenCalled()
+  })
+
+  it('closes a running client before launching via Steam when confirmed', async () => {
+    const root = readyToPlay({ confirm_before_close: true })
+    seedProfiles([makeProfile('alpha')])
+    const account = steamAccount()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    m.steam.activeAccount.mockResolvedValue(account)
+    m.steam.isRunning.mockReturnValue(true)
+    m.findGamePids.mockReturnValue([555])
+    m.killGameProcesses.mockResolvedValue([555])
+    const confirm = vi.fn(async () => true)
+    const ctrl = startController({ confirm })
+    await ctrl.playViaSteam('alpha')
+    expect(confirm).toHaveBeenCalledWith(
+      'EXBO Switch',
+      'Клиент STALZONE уже запущен. Закрыть его и запустить через Steam?'
+    )
+    expect(m.killGameProcesses).toHaveBeenCalledWith(root)
+    expect(m.steam.launchViaSteam).toHaveBeenCalledTimes(1)
+    expect(ctrl.getSnapshot().runningViaSteam).toBe(true)
+  })
+
+  it('reports Steam launch failures without leaving busy state', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha')])
+    const account = steamAccount()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    m.steam.activeAccount.mockResolvedValue(account)
+    m.steam.isRunning.mockReturnValue(true)
+    m.steam.launchViaSteam.mockRejectedValue(new Error('Steam не принял команду'))
+    const ctrl = startController()
+    await ctrl.playViaSteam('alpha')
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.busy).toBe(false)
+    expect(snapshot.busyAction).toBe('')
+    expect(snapshot.runningViaSteam).toBe(false)
+    expect(snapshot.runningLogin).toBe('')
+    expect(snapshot.statusText).toBe('Не удалось запустить игру через Steam')
+    expect(snapshot.statusColor).toBe(P.RED)
+    expect(dialogs.error).toHaveBeenCalledWith('EXBO Switch', 'Steam не принял команду')
+  })
+
+  it('tracks the Steam-launched process, handles close and clears state on stop', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha')])
+    const account = steamAccount()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    m.steam.activeAccount.mockResolvedValue(account)
+    m.steam.isRunning.mockReturnValue(true)
+    const ctrl = startController()
+    await ctrl.playViaSteam('alpha')
+    expect(ctrl.getSnapshot().runningViaSteam).toBe(true)
+
+    // Still inside the grace period and no process yet: keep the pending state.
+    clearTimeout((ctrl as any).pollTimer)
+    m.findGamePids.mockReturnValue([])
+    ;(ctrl as any).pollRunningGame()
+    expect(ctrl.getSnapshot().runningViaSteam).toBe(true)
+
+    clearTimeout((ctrl as any).pollTimer)
+    m.findGamePids.mockReturnValue([777])
+    ;(ctrl as any).pollRunningGame()
+    let snapshot = ctrl.getSnapshot()
+    expect(snapshot.runningPid).toBe(777)
+    expect(snapshot.runningLogin).toBe('alpha')
+    expect(snapshot.runningViaSteam).toBe(true)
+    expect(snapshot.statusText).toBe('Игра запущена через Steam (alpha)')
+    expect(snapshot.statusColor).toBe(P.GREEN)
+
+    clearTimeout((ctrl as any).pollTimer)
+    m.findGamePids.mockReturnValue([])
+    ;(ctrl as any).pollRunningGame()
+    snapshot = ctrl.getSnapshot()
+    expect(snapshot.runningPid).toBeNull()
+    expect(snapshot.runningLogin).toBe('')
+    expect(snapshot.runningViaSteam).toBe(false)
+    expect(snapshot.logs.some((l: any) => l.message === 'STALZONE закрыт (был alpha).')).toBe(true)
+
+    await ctrl.playViaSteam('alpha')
+    clearTimeout((ctrl as any).pollTimer)
+    m.killGameProcesses.mockResolvedValue([])
+    await ctrl.stopGame()
+    snapshot = ctrl.getSnapshot()
+    expect(snapshot.runningViaSteam).toBe(false)
+    expect(snapshot.runningLogin).toBe('')
+  })
+
+  it('warns when Steam never spawns the game within the grace period', async () => {
+    readyToPlay()
+    seedProfiles([makeProfile('alpha')])
+    const account = steamAccount()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([account])
+    m.steam.activeAccount.mockResolvedValue(account)
+    m.steam.isRunning.mockReturnValue(true)
+    const ctrl = startController()
+    await ctrl.playViaSteam('alpha')
+    clearTimeout((ctrl as any).pollTimer)
+    ;(ctrl as any).steamLaunchDeadline = Date.now() - 1
+    m.findGamePids.mockReturnValue([])
+    ;(ctrl as any).pollRunningGame()
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.runningViaSteam).toBe(false)
+    expect(snapshot.runningLogin).toBe('')
+    expect(snapshot.statusText).toBe('Игра не запустилась через Steam')
+    expect(snapshot.statusColor).toBe(P.RED)
+    expect(
+      snapshot.logs.some(
+        (l: any) => l.message === 'STALZONE не появился после запуска через Steam (alpha).'
+      )
+    ).toBe(true)
   })
 })
 
@@ -2015,6 +2289,227 @@ describe('AppController updates', () => {
     const ctrl = startController()
     ctrl.dispose()
     expect(m.updater.dispose).toHaveBeenCalledTimes(1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// STALZONE profile
+// ---------------------------------------------------------------------------
+describe('AppController STALZONE profile', () => {
+  const PROFILE_UUID = '11111111-2222-4333-8444-555555555555'
+
+  function sampleProfile(overrides: Record<string, any> = {}): any {
+    return {
+      region: 'ru',
+      username: 'TestCharacter',
+      uuid: PROFILE_UUID,
+      status: 'online',
+      alliance: 'stalker',
+      lastLogin: '2026-12-26T10:00:00Z',
+      displayedAchievements: ['ach-1'],
+      clan: {
+        id: 'clan-1',
+        name: 'Old Clan',
+        tag: 'OLD',
+        level: 3,
+        levelPoints: 100,
+        registrationTime: '2024-01-01T00:00:00Z',
+        alliance: 'stalker',
+        description: 'Old desc',
+        leader: 'Leader',
+        memberCount: 2,
+        memberRank: 'SERGEANT',
+        memberJoinTime: '2025-02-03T00:00:00Z',
+        members: [],
+        membersLoaded: false,
+        membersError: ''
+      },
+      stats: [],
+      warnings: [],
+      ...overrides
+    }
+  }
+
+  it('requires a token for character list and profile lookup', async () => {
+    writeConfig({ stalzone_token: '', emission_region: 'eu' })
+    const ctrl = startController()
+    await expect(ctrl.getStalzoneCharacters()).rejects.toMatchObject({ code: 'token' })
+    await expect(ctrl.getStalzoneProfile('TestCharacter')).rejects.toMatchObject({ code: 'token' })
+    expect(m.fetchCharacters).not.toHaveBeenCalled()
+    expect(m.fetchCharacterProfile).not.toHaveBeenCalled()
+  })
+
+  it('loads the character list with the configured token and region', async () => {
+    writeConfig({ stalzone_token: 'tok-list', emission_region: 'eu' })
+    const list = [
+      {
+        id: 'id-1',
+        uuid: PROFILE_UUID,
+        name: 'TestCharacter',
+        clanName: 'Clan',
+        clanTag: 'CLN',
+        createdTime: ''
+      }
+    ]
+    m.fetchCharacters.mockResolvedValue(list)
+    const ctrl = startController()
+    await expect(ctrl.getStalzoneCharacters()).resolves.toEqual({ region: 'eu', characters: list })
+    expect(m.fetchCharacters).toHaveBeenCalledWith('tok-list', 'eu')
+  })
+
+  it('loads a profile by UUID and enriches clan info with sorted members', async () => {
+    writeConfig({ stalzone_token: 'tok-profile', emission_region: 'ru' })
+    m.fetchCharacterProfile.mockResolvedValue(sampleProfile())
+    m.fetchClanInfo.mockResolvedValue({
+      id: 'clan-1',
+      name: 'New Clan',
+      tag: 'NEW',
+      level: 5,
+      levelPoints: 250,
+      registrationTime: '',
+      alliance: 'bandit',
+      description: '',
+      leader: 'NewLeader',
+      memberCount: 3
+    })
+    m.fetchClanMembers.mockResolvedValue([
+      { name: 'Zed', rank: 'RECRUIT', joinTime: '2025-01-01T00:00:00Z' },
+      { name: 'Alpha', rank: 'LEADER', joinTime: '2024-01-01T00:00:00Z' },
+      { name: 'Bob', rank: 'OFFICER', joinTime: '2024-06-01T00:00:00Z' }
+    ])
+    const ctrl = startController()
+    const profile = await ctrl.getStalzoneProfile(PROFILE_UUID)
+
+    expect(m.fetchCharacters).not.toHaveBeenCalled()
+    expect(m.fetchCharacterProfile).toHaveBeenCalledWith('tok-profile', 'ru', { uuid: PROFILE_UUID })
+    expect(m.fetchClanInfo).toHaveBeenCalledWith('tok-profile', 'ru', 'clan-1')
+    expect(m.fetchClanMembers).toHaveBeenCalledWith('tok-profile', 'ru', 'clan-1')
+    expect(profile.clan).toMatchObject({
+      id: 'clan-1',
+      name: 'New Clan',
+      tag: 'NEW',
+      level: 5,
+      levelPoints: 250,
+      registrationTime: '2024-01-01T00:00:00Z',
+      alliance: 'bandit',
+      description: 'Old desc',
+      leader: 'NewLeader',
+      memberCount: 3,
+      memberRank: 'SERGEANT',
+      memberJoinTime: '2025-02-03T00:00:00Z',
+      membersLoaded: true,
+      membersError: ''
+    })
+    expect(profile.clan?.members.map((member: any) => member.name)).toEqual(['Alpha', 'Bob', 'Zed'])
+    expect(profile.warnings).toEqual([])
+
+    const logged = ctrl
+      .getSnapshot()
+      .logs.map((entry) => entry.message)
+      .join('\n')
+    expect(logged).toContain('Профиль STALZONE загружен: TestCharacter (RU).')
+    expect(logged).not.toContain('tok-profile')
+  })
+
+  it('resolves a character name to UUID via /characters before loading the profile', async () => {
+    writeConfig({ stalzone_token: 'tok-name', emission_region: 'na' })
+    m.fetchCharacters.mockResolvedValue([
+      {
+        id: 'id-1',
+        uuid: PROFILE_UUID,
+        name: 'TestCharacter',
+        clanName: '',
+        clanTag: '',
+        createdTime: ''
+      }
+    ])
+    m.fetchCharacterProfile.mockResolvedValue(sampleProfile({ region: 'na', clan: null }))
+    const ctrl = startController()
+    const profile = await ctrl.getStalzoneProfile('  testcharacter ')
+    expect(m.fetchCharacters).toHaveBeenCalledWith('tok-name', 'na')
+    expect(m.fetchCharacterProfile).toHaveBeenCalledWith('tok-name', 'na', { uuid: PROFILE_UUID })
+    expect(profile.username).toBe('TestCharacter')
+    expect(profile.clan).toBeNull()
+  })
+
+  it('falls back to by-name lookup when /characters is unavailable', async () => {
+    writeConfig({ stalzone_token: 'tok-a', emission_region: 'ru' })
+    m.fetchCharacters.mockRejectedValue(
+      new StalzoneError('Недостаточно прав токена', { status: 403, code: 'forbidden' })
+    )
+    m.fetchCharacterProfile.mockResolvedValue(sampleProfile({ clan: null }))
+    const ctrl = startController()
+    await ctrl.getStalzoneProfile('TestCharacter')
+    expect(m.fetchCharacterProfile).toHaveBeenCalledWith('tok-a', 'ru', {
+      name: 'TestCharacter'
+    })
+  })
+
+  it('falls back to by-name when the resolved UUID profile is missing', async () => {
+    writeConfig({ stalzone_token: 'tok-b', emission_region: 'ru' })
+    m.fetchCharacters.mockResolvedValue([
+      {
+        id: 'id-1',
+        uuid: PROFILE_UUID,
+        name: 'TestCharacter',
+        clanName: '',
+        clanTag: '',
+        createdTime: ''
+      }
+    ])
+    m.fetchCharacterProfile
+      .mockRejectedValueOnce(
+        new StalzoneError('Персонаж не найден', { status: 404, code: 'not-found' })
+      )
+      .mockResolvedValueOnce(sampleProfile({ clan: null }))
+    const ctrl = startController()
+    await ctrl.getStalzoneProfile('TestCharacter')
+    expect(m.fetchCharacterProfile).toHaveBeenNthCalledWith(1, 'tok-b', 'ru', {
+      uuid: PROFILE_UUID
+    })
+    expect(m.fetchCharacterProfile).toHaveBeenNthCalledWith(2, 'tok-b', 'ru', {
+      name: 'TestCharacter'
+    })
+  })
+
+  it('keeps the embedded clan and reports warnings when clan requests fail', async () => {
+    writeConfig({ stalzone_token: 'tok-w', emission_region: 'ru' })
+    m.fetchCharacterProfile.mockResolvedValue(sampleProfile())
+    m.fetchClanInfo.mockRejectedValue(
+      new StalzoneError('clan info down', { status: 403, code: 'forbidden' })
+    )
+    m.fetchClanMembers.mockRejectedValue(
+      new StalzoneError('members down', { status: 401, code: 'auth' })
+    )
+    const ctrl = startController()
+    const profile = await ctrl.getStalzoneProfile(PROFILE_UUID)
+    expect(profile.clan).toMatchObject({
+      name: 'Old Clan',
+      tag: 'OLD',
+      membersLoaded: false,
+      membersError: 'members down'
+    })
+    expect(profile.warnings).toEqual([
+      'Не удалось обновить данные клана: clan info down',
+      'Список участников клана недоступен: members down'
+    ])
+  })
+
+  it('rejects an empty query and logs failures without the token', async () => {
+    writeConfig({ stalzone_token: 'secret-tok-123', emission_region: 'ru' })
+    m.fetchCharacterProfile.mockRejectedValue(
+      new StalzoneError('Персонаж не найден', { status: 404, code: 'not-found' })
+    )
+    const ctrl = startController()
+    await expect(ctrl.getStalzoneProfile('   ')).rejects.toMatchObject({ code: 'bad-request' })
+    expect(m.fetchCharacters).not.toHaveBeenCalled()
+    await expect(ctrl.getStalzoneProfile(PROFILE_UUID)).rejects.toThrow('Персонаж не найден')
+    const logged = ctrl
+      .getSnapshot()
+      .logs.map((entry) => entry.message)
+      .join('\n')
+    expect(logged).toContain('Не удалось загрузить профиль STALZONE: Персонаж не найден')
+    expect(logged).not.toContain('secret-tok-123')
   })
 })
 

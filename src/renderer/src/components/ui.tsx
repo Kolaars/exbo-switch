@@ -28,6 +28,10 @@ export type IconName =
   | 'external'
   | 'info'
   | 'check'
+  | 'user'
+  | 'users'
+  | 'search'
+  | 'steam'
 
 const ICON_PATHS: Record<IconName, React.ReactNode> = {
   play: <path d="M8 5.4v13.2a.6.6 0 0 0 .93.5l10.3-6.6a.6.6 0 0 0 0-1L8.93 4.9A.6.6 0 0 0 8 5.4Z" />,
@@ -96,7 +100,36 @@ const ICON_PATHS: Record<IconName, React.ReactNode> = {
       <path d="M12 7.9h.01" />
     </>
   ),
-  check: <path d="M4.5 12.5 9.5 17.5 19.5 6.8" />
+  check: <path d="M4.5 12.5 9.5 17.5 19.5 6.8" />,
+  user: (
+    <>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4.5 20a7.5 7.5 0 0 1 15 0" />
+    </>
+  ),
+  users: (
+    <>
+      <circle cx="9" cy="8" r="3.5" />
+      <path d="M2.8 19.5a6.2 6.2 0 0 1 12.4 0" />
+      <path d="M16 4.9a3.4 3.4 0 0 1 0 6.4" />
+      <path d="M17.6 14.4a5.6 5.6 0 0 1 3.6 5.1" />
+    </>
+  ),
+  search: (
+    <>
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="M16 16l4.5 4.5" />
+    </>
+  ),
+  steam: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <circle cx="15.7" cy="8.6" r="2.1" />
+      <circle cx="9.2" cy="13.9" r="2.5" />
+      <path d="M7.1 12.6 4.6 11.5" />
+      <path d="M11.4 12.4 14 10.1" />
+    </>
+  )
 }
 
 export function Icon({

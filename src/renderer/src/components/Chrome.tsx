@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react'
 import type {
   AppSnapshot,
+  BusyAction,
   EmissionView,
   LogEntry,
   ProfileView,
@@ -377,7 +378,21 @@ export function Sidebar({
 // ---------------------------------------------------------------------------
 // Detail card + action deck
 // ---------------------------------------------------------------------------
-export function DetailCard({ profile }: { profile: ProfileView | null }): React.JSX.Element {
+export function DetailCard({
+  profile,
+  onProfile
+}: {
+  profile: ProfileView | null
+  onProfile: () => void
+}): React.JSX.Element {
+  const profileButton = (
+    <Tip text="Профиль персонажа STALZONE: клан, достижения и статистика. Нужен токен API в настройках.">
+      <button type="button" className="btn btn-panel detail-profile-btn" onClick={onProfile}>
+        <Icon name="user" size={13} />
+        <span>Профиль</span>
+      </button>
+    </Tip>
+  )
   if (!profile) {
     return (
       <div className="detail-card detail-empty">
@@ -389,6 +404,7 @@ export function DetailCard({ profile }: { profile: ProfileView | null }): React.
             <div className="detail-meta">&nbsp;</div>
             <div className="detail-hint">Совет: нажмите «Добавить», чтобы начать.</div>
           </div>
+          {profileButton}
         </div>
       </div>
     )
@@ -418,6 +434,7 @@ export function DetailCard({ profile }: { profile: ProfileView | null }): React.
             {profile.hint}
           </div>
         </div>
+        {profileButton}
       </div>
     </div>
   )
@@ -426,42 +443,77 @@ export function DetailCard({ profile }: { profile: ProfileView | null }): React.
 export function ActionDeck({
   profile,
   busy,
+  busyAction,
   installReady,
   running,
+  runningViaSteam,
   onPlay,
+  onPlaySteam,
   onRefresh,
   onStop
 }: {
   profile: ProfileView | null
   busy: boolean
+  busyAction: BusyAction
   installReady: boolean
   running: boolean
+  runningViaSteam: boolean
   onPlay: () => void
+  onPlaySteam: () => void
   onRefresh: () => void
   onStop: () => void
 }): React.JSX.Element {
   const playDisabled = !profile || busy
+  const steamDisabled = !profile || busy
   const refreshDisabled = !profile || busy
+  const exboBusy = busy && busyAction !== 'steam'
+  const steamBusy = busy && busyAction === 'steam'
+  let note = 'Сессия обновится автоматически при запуске'
+  if (running) {
+    note = runningViaSteam ? 'Игра запущена через Steam' : 'Игра запущена через EXBO'
+  }
   return (
     <div className="actions">
-      <button
-        type="button"
-        className={`play-btn${playDisabled ? ' disabled' : ''}`}
-        disabled={playDisabled}
-        onClick={onPlay}
-      >
-        {busy ? (
-          <>
-            <span className="spinner" aria-hidden="true" />
-            Запускаю…
-          </>
-        ) : (
-          <>
-            <Icon name="play" size={17} />
-            Играть
-          </>
-        )}
-      </button>
+      <div className="play-row">
+        <button
+          type="button"
+          className={`play-btn${playDisabled ? ' disabled' : ''}`}
+          disabled={playDisabled}
+          onClick={onPlay}
+        >
+          {exboBusy ? (
+            <>
+              <span className="spinner" aria-hidden="true" />
+              Запускаю…
+            </>
+          ) : (
+            <>
+              <Icon name="play" size={17} />
+              Играть
+            </>
+          )}
+        </button>
+        <Tip text="Запустить STALZONE через Steam под привязанным к профилю или активным Steam-аккаунтом. Вход EXBO не требуется.">
+          <button
+            type="button"
+            className={`steam-play-btn${steamDisabled ? ' disabled' : ''}`}
+            disabled={steamDisabled}
+            onClick={onPlaySteam}
+          >
+            {steamBusy ? (
+              <>
+                <span className="spinner" aria-hidden="true" />
+                Запускаю…
+              </>
+            ) : (
+              <>
+                <Icon name="steam" size={16} />
+                Играть через Steam
+              </>
+            )}
+          </button>
+        </Tip>
+      </div>
       <div className="actions-row">
         <button
           type="button"
@@ -482,7 +534,7 @@ export function ActionDeck({
           Остановить игру
         </button>
       </div>
-      <div className="actions-note">Сессия обновится автоматически при запуске</div>
+      <div className="actions-note">{note}</div>
     </div>
   )
 }

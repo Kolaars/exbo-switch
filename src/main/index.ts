@@ -62,6 +62,7 @@ function registerIpc(): void {
   handle<void>('api:refreshProfile', (login: string) => ctrl().refreshProfile(login))
   handle<void>('api:playSelected', () => ctrl().playSelected())
   handle<void>('api:playProfile', (login: string) => ctrl().playProfile(login))
+  handle<void>('api:playViaSteam', (login: string) => ctrl().playViaSteam(login))
   handle<void>('api:stopGame', () => ctrl().stopGame())
   handle<void>('api:importCurrentAccount', () => ctrl().importCurrentAccount())
   handle<void>('api:clearLog', () => ctrl().clearLog())
@@ -98,6 +99,8 @@ function registerIpc(): void {
   handle('api:recomputeHwid', () => ctrl().recomputeHwid())
   handle('api:refreshEmission', () => ctrl().refreshEmission())
   handle('api:refreshStorm', () => ctrl().refreshStorm())
+  handle('api:getStalzoneCharacters', () => ctrl().getStalzoneCharacters())
+  handle('api:getStalzoneProfile', (query: string) => ctrl().getStalzoneProfile(query))
 
   handle<UpdateView>('api:checkForUpdates', () => ctrl().checkForUpdates())
   handle<UpdateView>('api:downloadUpdate', () => ctrl().downloadUpdate())

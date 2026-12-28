@@ -110,6 +110,35 @@ export class StormError extends Error {
   }
 }
 
+export type StalzoneErrorCode =
+  | 'token'
+  | 'auth'
+  | 'forbidden'
+  | 'not-found'
+  | 'bad-request'
+  | 'unprocessable'
+  | 'rate-limit'
+  | 'empty'
+  | 'parse'
+  | 'http'
+  | 'network'
+
+/** Error returned by the official STALZONE API client (never includes the token). */
+export class StalzoneError extends Error {
+  readonly status: number
+  readonly code: StalzoneErrorCode
+
+  constructor(
+    message: string,
+    opts: { status?: number; code?: StalzoneErrorCode } = {}
+  ) {
+    super(message)
+    this.name = 'StalzoneError'
+    this.status = opts.status ?? 0
+    this.code = opts.code ?? 'http'
+  }
+}
+
 export class GameError extends Error {
   constructor(message: string) {
     super(message)

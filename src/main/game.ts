@@ -12,7 +12,13 @@ import { readRegistryString } from './winreg'
 export { GameError }
 
 export const GAME_DIR_NAME = 'STALZONE'
-export const GAME_EXE_NAMES = new Set(['stalzone.exe', 'stalzonew.exe', 'exenslauncher.exe'])
+export const GAME_EXE_NAMES = new Set([
+  'stalzone.exe',
+  'stalzonew.exe',
+  'exenslauncher.exe',
+  'stalzoner.exe',
+  'start_protected_game.exe'
+])
 
 function isDir(p: string): boolean {
   try {

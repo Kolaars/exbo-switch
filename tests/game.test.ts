@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { GameError } from '../src/main/errors'
 import {
+  GAME_EXE_NAMES,
   GameInstall,
   INTERESTING_LOG,
   bootstrapSha1,
@@ -286,6 +287,18 @@ describe('launchGame', () => {
 })
 
 describe('process discovery helpers', () => {
+  it('recognises both EXBO and native Steam client executables', () => {
+    expect([...GAME_EXE_NAMES]).toEqual(
+      expect.arrayContaining([
+        'stalzone.exe',
+        'stalzonew.exe',
+        'exenslauncher.exe',
+        'stalzoner.exe',
+        'start_protected_game.exe'
+      ])
+    )
+  })
+
   it('returns nothing for an empty root', () => {
     expect(findGamePids('')).toEqual([])
   })
