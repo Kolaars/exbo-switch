@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PALETTE as P } from '../src/shared/palette'
+import { BackgroundStore } from '../src/main/backgrounds'
+import { RewardsStore } from '../src/main/rewards-store'
 import { APP_VERSION } from '../src/shared/types'
 import type { Config, ProfileView, SteamAccount, UpdateView } from '../src/shared/types'
 
@@ -1520,6 +1522,169 @@ describe('AppController play flow', () => {
       )
     ).toBe(true)
   })
+
+  it('launches STALZONE under a chosen Steam account and switches when needed', async () => {
+    readyToPlay({ auto_switch_steam: false })
+    const polaris = steamAccount({
+      steamid: '76561198000000001',
+      account_name: 'demo_polaris',
+      persona_name: 'Polaris'
+    })
+    const vega = steamAccount({
+      steamid: '76561198000000002',
+      account_name: 'demo_vega',
+      persona_name: 'Vega',
+      most_recent: false,
+      auto_login: false
+    })
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([vega, polaris])
+    m.steam.sortedAccounts.mockImplementation((accounts: any[]) =>
+      [...accounts].sort((a, b) => Number(b.most_recent) - Number(a.most_recent))
+    )
+    m.steam.activeAccount.mockResolvedValue(polaris)
+    m.steam.isRunning.mockReturnValue(true)
+    const confirm = vi.fn(async () => true)
+    const ctrl = startController({ confirm })
+    await ctrl.playSteamAccount(vega.steamid)
+
+    expect(confirm).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Переключить Steam на аккаунт Vega (demo_vega)?')
+    )
+    expect(m.steam.switchAccount).toHaveBeenCalledWith(vega.steamid, expect.any(Function))
+    expect(m.steam.launchViaSteam).toHaveBeenCalledWith(1818450, expect.any(Function))
+    expect(m.api.authenticate).not.toHaveBeenCalled()
+    expect(m.launchGame).not.toHaveBeenCalled()
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.busy).toBe(false)
+    expect(snapshot.busySteamId).toBe('')
+    expect(snapshot.runningViaSteam).toBe(true)
+    expect(snapshot.runningSteamId).toBe(vega.steamid)
+    expect(snapshot.runningLogin).toBe('')
+    expect(snapshot.statusText).toBe('Запускаю Vega через Steam…')
+    await vi.waitFor(() => {
+      expect(ctrl.getSnapshot().steam.accounts.map((a) => a.steamid)).toEqual([
+        polaris.steamid,
+        vega.steamid
+      ])
+    })
+    const messages = snapshot.logs.map((entry: any) => entry.message)
+    expect(messages).toContain(
+      'Запускаю STALZONE через Steam под Steam-аккаунтом Vega (demo_vega)…'
+    )
+    expect(messages).toContain('STALZONE запускается через Steam. Вход EXBO не требуется.')
+  })
+
+  it('launches directly when Steam already runs under the chosen account', async () => {
+    readyToPlay({ auto_switch_steam: false })
+    const vega = steamAccount({
+      steamid: '76561198000000002',
+      account_name: 'demo_vega',
+      persona_name: 'Vega'
+    })
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([vega])
+    m.steam.activeAccount.mockResolvedValue(vega)
+    m.steam.isRunning.mockReturnValue(true)
+    const confirm = vi.fn(async () => true)
+    const ctrl = startController({ confirm })
+    await ctrl.playSteamAccount(vega.steamid)
+
+    expect(confirm).not.toHaveBeenCalled()
+    expect(m.steam.switchAccount).not.toHaveBeenCalled()
+    expect(m.steam.launchViaSteam).toHaveBeenCalledWith(1818450, expect.any(Function))
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.runningSteamId).toBe(vega.steamid)
+    expect(snapshot.logs.map((l: any) => l.message)).toContain(
+      'Steam: используется Vega (demo_vega).'
+    )
+  })
+
+  it('aborts playSteamAccount when the account switch is declined', async () => {
+    readyToPlay({ auto_switch_steam: false })
+    const polaris = steamAccount({
+      steamid: '76561198000000001',
+      account_name: 'demo_polaris',
+      persona_name: 'Polaris'
+    })
+    const vega = steamAccount({
+      steamid: '76561198000000002',
+      account_name: 'demo_vega',
+      persona_name: 'Vega'
+    })
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([polaris, vega])
+    m.steam.activeAccount.mockResolvedValue(polaris)
+    m.steam.isRunning.mockReturnValue(true)
+    const confirm = vi.fn(async () => false)
+    const ctrl = startController({ confirm })
+    await ctrl.playSteamAccount(vega.steamid)
+
+    expect(confirm).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Переключить Steam на аккаунт Vega (demo_vega)?')
+    )
+    expect(m.steam.switchAccount).not.toHaveBeenCalled()
+    expect(m.steam.launchViaSteam).not.toHaveBeenCalled()
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.busy).toBe(false)
+    expect(snapshot.runningViaSteam).toBe(false)
+    expect(snapshot.logs.map((l: any) => l.message)).toContain(
+      'Запуск через Steam отменён: смена Steam-аккаунта отклонена.'
+    )
+  })
+
+  it('reports missing Steam or an unknown Steam account for playSteamAccount', async () => {
+    readyToPlay()
+    const ctrl = startController()
+    await ctrl.playSteamAccount('76561198000000002')
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      expect.stringContaining('Steam не найден на этом компьютере')
+    )
+    dialogs.error.mockClear()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([steamAccount()])
+    await ctrl.playSteamAccount('missing')
+    expect(dialogs.error).toHaveBeenCalledWith(
+      'EXBO Switch',
+      'Этот Steam-аккаунт больше не сохранён в Steam.'
+    )
+    expect(m.steam.launchViaSteam).not.toHaveBeenCalled()
+  })
+
+  it('marks a profile bound to the Steam account as running', async () => {
+    const root = readyToPlay()
+    const bound = steamAccount({
+      steamid: '76561198000000009',
+      account_name: 'bound_demo',
+      persona_name: 'Bound Demo'
+    })
+    seedProfiles([
+      makeProfile('alpha', {
+        steam_id: bound.steamid,
+        steam_account: 'bound_demo',
+        steam_persona: 'Bound Demo'
+      })
+    ])
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([bound])
+    m.steam.activeAccount.mockResolvedValue(bound)
+    m.steam.isRunning.mockReturnValue(true)
+    const ctrl = startController()
+    await ctrl.playSteamAccount(bound.steamid)
+
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.runningLogin).toBe('alpha')
+    expect(snapshot.runningSteamId).toBe(bound.steamid)
+    expect(snapshot.profiles[0]).toMatchObject({
+      running: true,
+      hint: 'Игра запущена через Steam.'
+    })
+    expect(new ProfileStore().get('alpha')?.last_used).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+    expect(m.findGamePids).toHaveBeenCalledWith(root)
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -1619,6 +1784,212 @@ describe('AppController settings and HWID', () => {
     expect(ctrl.detectGameFolder()).toBeNull()
   })
 
+  it('saves appearance preferences and cosmetic selection', async () => {
+    writeConfig({ game_root: '' })
+    const ctrl = startController()
+    const base = ctrl.getSnapshot().config
+    await ctrl.saveSettings({
+      ...base,
+      theme: 'dark',
+      background: 'classic',
+      bg_dim: 120,
+      bg_blur: -3,
+      bg_muted: true,
+      glass_panels: true,
+      snow_effect: '',
+      frame: '',
+      title: ''
+    } as any)
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(saved).toMatchObject({
+      theme: 'dark',
+      background: 'classic',
+      bg_dim: 80,
+      bg_blur: 0,
+      bg_muted: true,
+      glass_panels: true,
+      snow_effect: ''
+    })
+    expect(ctrl.getSnapshot().cosmetics).toEqual({ unlocked: [], frame: '', title: '' })
+  })
+
+  it('rejects locked or unknown cosmetics and allows unlocked ones', async () => {
+    writeConfig({ game_root: '' })
+    new RewardsStore().addUnlocked([
+      'new-year-night',
+      'aurora',
+      'snow-first',
+      'frame-snowflake',
+      'title-polar-explorer'
+    ])
+    const ctrl = startController()
+    const base = ctrl.getSnapshot().config
+
+    for (const patch of [
+      { theme: 'polar-night' },
+      { background: 'northern-lights' },
+      { background: 'bg-unknown' },
+      { theme: 'no-such-theme' },
+      { snow_effect: 'snow-blizzard' },
+      { snow_effect: 'no-such-snow' },
+      { frame: 'frame-aurora' },
+      { frame: 'no-such-frame' },
+      { title: 'title-january-legend' },
+      { title: 'no-such-title' }
+    ]) {
+      await expect(ctrl.saveSettings({ ...base, ...patch } as any)).rejects.toThrow()
+    }
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).theme).toBe('dark')
+    expect(ctrl.getSnapshot().cosmetics).toEqual({
+      unlocked: [
+        'new-year-night',
+        'aurora',
+        'snow-first',
+        'frame-snowflake',
+        'title-polar-explorer'
+      ],
+      frame: '',
+      title: ''
+    })
+
+    await ctrl.saveSettings({
+      ...base,
+      theme: 'new-year-night',
+      background: 'aurora',
+      snow_effect: 'snow-first',
+      frame: 'frame-snowflake',
+      title: 'title-polar-explorer'
+    } as any)
+    expect(ctrl.getSnapshot().config).toMatchObject({
+      theme: 'new-year-night',
+      background: 'aurora',
+      snow_effect: 'snow-first'
+    })
+    expect(ctrl.getSnapshot().cosmetics).toMatchObject({
+      frame: 'frame-snowflake',
+      title: 'title-polar-explorer'
+    })
+
+    // Keeping an already unlocked selection is fine, clearing is fine too.
+    await ctrl.saveSettings({
+      ...ctrl.getSnapshot().config,
+      frame: '',
+      title: ''
+    } as any)
+    expect(ctrl.getSnapshot().cosmetics).toMatchObject({ frame: '', title: '' })
+  })
+
+  it('validates and stores custom backgrounds with delete and limit handling', async () => {
+    writeConfig({ game_root: '' })
+    const ctrl = startController()
+    const jpeg = Uint8Array.from([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x03, 0x03, 0x01, 0x11, 0x00,
+      0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+    ])
+
+    await expect(
+      ctrl.saveBackground({ name: 'bad', bytes: Uint8Array.from([1, 2, 3]), suggested_dim: 10 })
+    ).rejects.toThrow('JPEG')
+    await expect(
+      ctrl.saveBackground({ name: 'empty', bytes: new Uint8Array(), suggested_dim: 10 })
+    ).rejects.toThrow('Пустой')
+
+    const entries = await ctrl.saveBackground({
+      name: '  Мой\u0000 фон  ',
+      bytes: jpeg,
+      suggested_dim: 200
+    })
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({
+      name: 'Мой фон',
+      width: 3,
+      height: 2,
+      bytes: jpeg.length,
+      suggested_dim: 80
+    })
+    const id = entries[0].id
+    expect(fs.existsSync(path.join(home, 'backgrounds', `${id}.jpg`))).toBe(true)
+    expect(Array.from(await ctrl.getBackgroundImage(id))).toEqual(Array.from(jpeg))
+    expect(ctrl.getSnapshot().config.custom_backgrounds).toEqual(entries)
+
+    await expect(ctrl.getBackgroundImage('bg-ffffffff')).rejects.toThrow('не найден')
+
+    await ctrl.saveSettings({
+      ...ctrl.getSnapshot().config,
+      background: `custom:${id}`,
+      bg_dim: entries[0].suggested_dim
+    } as any)
+    expect(ctrl.getSnapshot().config.background).toBe(`custom:${id}`)
+
+    const afterDelete = await ctrl.deleteBackground(id)
+    expect(afterDelete).toEqual([])
+    expect(ctrl.getSnapshot().config.background).toBe('theme')
+    expect(fs.existsSync(path.join(home, 'backgrounds', `${id}.jpg`))).toBe(false)
+    await expect(ctrl.deleteBackground(id)).rejects.toThrow('не найден')
+
+    for (let index = 0; index < 5; index++) {
+      await ctrl.saveBackground({ name: `Фон ${index + 1}`, bytes: jpeg, suggested_dim: 10 })
+    }
+    await expect(
+      ctrl.saveBackground({ name: 'Лишний', bytes: jpeg, suggested_dim: 10 })
+    ).rejects.toThrow('не больше 5')
+    expect(ctrl.getSnapshot().config.custom_backgrounds).toHaveLength(5)
+  })
+
+  it('cleans up orphaned background files and missing entries at startup', async () => {
+    const presentId = 'bg-abcdef'
+    writeConfig({
+      game_root: '',
+      background: `custom:${presentId}`,
+      custom_backgrounds: [
+        {
+          id: presentId,
+          name: 'Потерянный',
+          added_at: '2026-12-30T00:00:00+00:00',
+          width: 3,
+          height: 2,
+          bytes: 23,
+          suggested_dim: 10
+        }
+      ]
+    })
+    fs.mkdirSync(path.join(home, 'backgrounds'), { recursive: true })
+    fs.writeFileSync(path.join(home, 'backgrounds', 'bg-999999.jpg'), 'orphan')
+    const ctrl = startController()
+    expect(ctrl.getSnapshot().config.custom_backgrounds).toEqual([])
+    expect(ctrl.getSnapshot().config.background).toBe('theme')
+    expect(fs.existsSync(path.join(home, 'backgrounds', 'bg-999999.jpg'))).toBe(false)
+
+    controller?.dispose()
+    controller = null
+    writeConfig({ game_root: '' })
+    fs.mkdirSync(path.join(home, 'backgrounds'), { recursive: true })
+    const jpeg = Uint8Array.from([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x03, 0x03, 0x01, 0x11, 0x00,
+      0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+    ])
+    const store = new BackgroundStore()
+    store.write('bg-123456', jpeg)
+    writeConfig({
+      game_root: '',
+      background: 'custom:bg-123456',
+      custom_backgrounds: [
+        {
+          id: 'bg-123456',
+          name: 'Живой',
+          added_at: '2026-12-30T00:00:00+00:00',
+          width: 3,
+          height: 2,
+          bytes: jpeg.length,
+          suggested_dim: 10
+        }
+      ]
+    })
+    const restarted = startController()
+    expect(restarted.getSnapshot().config.custom_backgrounds).toHaveLength(1)
+    expect(restarted.getSnapshot().config.background).toBe('custom:bg-123456')
+  })
+
   it('reports emission/storm refresh preconditions', () => {
     writeConfig({ emission_enabled: false, storm_enabled: false })
     const ctrl = startController()
@@ -1696,6 +2067,25 @@ describe('AppController Steam integration', () => {
       'Demo Persona (demo_steam)'
     ])
     expect(choices[2].account?.steamid).toBe(demo.steamid)
+  })
+
+  it('exposes the Steam dialog state in snapshots', async () => {
+    writeConfig()
+    const demo = steamAccount()
+    m.steam.available.mockReturnValue(true)
+    m.steam.readAccounts.mockResolvedValue([demo])
+    m.steam.activeAccount.mockResolvedValue(demo)
+    m.steam.isRunning.mockReturnValue(true)
+    const ctrl = startController()
+    await vi.waitFor(() => expect(ctrl.getSnapshot().steam.accounts).toHaveLength(1))
+    const state = ctrl.getSnapshot().steam
+    expect(state).toMatchObject({ available: true, activeId: demo.steamid, running: true })
+    expect(state.accounts[0]).toMatchObject({
+      steamid: demo.steamid,
+      label: 'Demo Persona (demo_steam)',
+      display_name: 'Demo Persona',
+      initials: 'ST'
+    })
   })
 
   it('adds a missing bound account to Steam choices and deduplicates names', async () => {

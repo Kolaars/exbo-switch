@@ -6,8 +6,10 @@ import { APP_NAME } from '../shared/types'
 export interface RuntimePaths {
   dataDir: string
   profilesFile: string
+  rewardsFile: string
   configFile: string
   logFile: string
+  backgroundsDir: string
   resourceRoot: string
   appDir: string
 }
@@ -54,8 +56,10 @@ export function getRuntimePaths(): RuntimePaths {
   return {
     dataDir: dir,
     profilesFile: path.join(dir, 'profiles.dat'),
+    rewardsFile: path.join(dir, 'rewards.dat'),
     configFile: path.join(dir, 'config.json'),
     logFile: path.join(dir, 'launcher.log'),
+    backgroundsDir: path.join(dir, 'backgrounds'),
     resourceRoot: resourceRoot(),
     appDir: appDir()
   }

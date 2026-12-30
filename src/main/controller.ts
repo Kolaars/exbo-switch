@@ -6,6 +6,15 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { PALETTE as P } from '../shared/palette'
+import {
+  isCosmeticUnlocked,
+  isKnownBackgroundId,
+  isKnownFrameId,
+  isKnownSnowfallId,
+  isKnownThemeId,
+  isKnownTitleId,
+  parseCustomBackgroundValue
+} from '../shared/cosmetics'
 import { APP_DISPLAY_NAME, APP_VERSION } from '../shared/types'
 import type {
   AddPasswordInput,
@@ -16,7 +25,9 @@ import type {
   CharacterProfileView,
   ChipView,
   Config,
+  CosmeticState,
   CurrentExboInfo,
+  CustomBackground,
   EditProfileInput,
   EmissionView,
   ExternalLinkKind,
@@ -26,6 +37,7 @@ import type {
   Profile,
   ProfileStatusView,
   ProfileView,
+  SaveBackgroundInput,
   SettingsInput,
   StalzoneCharactersResult,
   StalzoneClanInfo,
@@ -91,7 +103,26 @@ import {
   fetchStorm
 } from './storm'
 import * as steam from './steam'
-import { ConfigStore, ProfileStore, StoreError, cloneProfile, newProfile, profileInitials, profileName, readCurrentExboAccount, utcNow } from './store'
+import {
+  BackgroundStore,
+  sanitizeBackgroundName,
+  toBytes,
+  validateCompressedBackground
+} from './backgrounds'
+import { RewardsStore } from './rewards-store'
+import {
+  ConfigStore,
+  MAX_CUSTOM_BACKGROUNDS,
+  ProfileStore,
+  StoreError,
+  clampInt,
+  cloneProfile,
+  newProfile,
+  profileInitials,
+  profileName,
+  readCurrentExboAccount,
+  utcNow
+} from './store'
 import { fetchEmission } from './emission'
 import {
   fetchCharacterProfile,
@@ -239,6 +270,8 @@ export class AppController {
   private runningPid: number | null = null
   private runningLogin = ''
   private runningViaSteam = false
+  private runningSteamId = ''
+  private busySteamId = ''
   private steamLaunchDeadline = 0
   private monitorAbort: AbortController | null = null
   private statusText = ''
@@ -247,12 +280,20 @@ export class AppController {
   private cfgStore!: ConfigStore
   private cfg!: Config
   private profiles!: ProfileStore
+  private rewardsStore!: RewardsStore
+  private backgroundStore!: BackgroundStore
   private storeError = ''
   private install: GameInstall | null = null
 
   private gameChip: ChipView = { text: '●  Игра не найдена', color: P.RED, ok: false }
   private hwidChip: ChipView = { text: '●  HWID не готов', color: P.YELLOW, ok: false }
   private steamChip: ChipView = { text: '●  Steam не найден', color: P.MUTED_DARK, ok: false }
+  private steamState: SteamDialogState = {
+    available: false,
+    accounts: [],
+    activeId: '',
+    running: false
+  }
 
   // UI log
   private logs: LogEntry[] = []
@@ -302,6 +343,22 @@ export class AppController {
   start(): void {
     this.cfgStore = new ConfigStore()
     this.cfg = this.cfgStore.config
+    this.rewardsStore = new RewardsStore()
+    this.backgroundStore = new BackgroundStore()
+    const reconciled = this.backgroundStore.reconcile(this.cfg.custom_backgrounds)
+    const configPatch: Partial<Config> = {}
+    if (reconciled.changed) configPatch.custom_backgrounds = reconciled.entries
+    const selectedCustom = parseCustomBackgroundValue(this.cfg.background)
+    if (
+      selectedCustom &&
+      !reconciled.entries.some((entry) => entry.id === selectedCustom)
+    ) {
+      configPatch.background = 'theme'
+    }
+    if (Object.keys(configPatch).length) {
+      this.cfgStore.update(configPatch)
+      this.cfg = this.cfgStore.config
+    }
     try {
       this.profiles = new ProfileStore()
     } catch (exc) {
@@ -317,6 +374,9 @@ export class AppController {
     }
 
     this.log(`${APP_DISPLAY_NAME} ${APP_VERSION} готов к работе.`, 'info')
+    if (this.rewardsStore.loadError) {
+      this.log(this.rewardsStore.loadError, 'warn')
+    }
     if (this.storeError) {
       this.log(`${this.storeError} Создан новый пустой список аккаунтов.`, 'warn')
     }
@@ -639,7 +699,10 @@ export class AppController {
     const profiles = this.normalizeSelection()
     return {
       version: APP_VERSION,
-      config: { ...this.cfg },
+      config: {
+        ...this.cfg,
+        custom_backgrounds: this.cfg.custom_backgrounds.map((item) => ({ ...item }))
+      },
       install: this.install && this.install.isValid() ? { root: this.install.root } : null,
       profiles: profiles.map((profile) => this.profileToView(profile)),
       selectedLogin: this.selectedLogin,
@@ -660,7 +723,27 @@ export class AppController {
       },
       endpointLabel: String(this.cfg.endpoint || '').replace(/^https?:\/\//, ''),
       storeError: this.storeError,
-      update: this.currentUpdateView()
+      update: this.currentUpdateView(),
+      steam: {
+        available: this.steamState.available,
+        accounts: this.steamState.accounts.map((account) => ({ ...account })),
+        activeId: this.steamState.activeId,
+        running: this.steamState.running
+      },
+      runningSteamId: this.runningSteamId,
+      busySteamId: this.busySteamId,
+      cosmetics: this.cosmeticState()
+    }
+  }
+
+  private cosmeticState(): CosmeticState {
+    const selection = this.rewardsStore
+      ? this.rewardsStore.getSelection()
+      : { frame: '', title: '' }
+    return {
+      unlocked: this.rewardsStore ? this.rewardsStore.getUnlocked() : [],
+      frame: selection.frame,
+      title: selection.title
     }
   }
 
@@ -691,13 +774,35 @@ export class AppController {
     } else {
       this.hwidChip = { text: '●  HWID не готов', color: P.YELLOW, ok: false }
     }
-    void this.updateSteamChip()
+    void this.updateSteamState()
     this.pushSnapshot()
   }
 
-  private async updateSteamChip(): Promise<void> {
+  private async readSteamState(): Promise<SteamDialogState> {
+    if (!steam.available()) {
+      return { available: false, accounts: [], activeId: '', running: false }
+    }
+    const accounts = steam.sortedAccounts(await steam.readAccounts())
+    const active = accounts.length ? await steam.activeAccount(accounts) : null
+    const running = steam.isRunning()
+    const views: SteamAccountView[] = accounts.map((account) => ({
+      ...account,
+      label: steam.steamAccountLabel(account),
+      display_name: steam.steamAccountDisplayName(account),
+      initials: steam.steamAccountInitials(account)
+    }))
+    return {
+      available: true,
+      accounts: views,
+      activeId: active ? active.steamid : '',
+      running
+    }
+  }
+
+  private async updateSteamState(): Promise<void> {
     if (!steam.available()) {
       this.steamChip = { text: '●  Steam не найден', color: P.MUTED_DARK, ok: false }
+      this.steamState = { available: false, accounts: [], activeId: '', running: false }
       this.pushSnapshot()
       return
     }
@@ -705,6 +810,18 @@ export class AppController {
       const accounts = await steam.readAccounts()
       const current = accounts.length ? await steam.activeAccount(accounts) : null
       const running = steam.isRunning()
+      const views: SteamAccountView[] = steam.sortedAccounts(accounts).map((account) => ({
+        ...account,
+        label: steam.steamAccountLabel(account),
+        display_name: steam.steamAccountDisplayName(account),
+        initials: steam.steamAccountInitials(account)
+      }))
+      this.steamState = {
+        available: true,
+        accounts: views,
+        activeId: current ? current.steamid : '',
+        running
+      }
       if (current === null) {
         this.steamChip = { text: '●  Steam: войти', color: P.YELLOW, ok: false }
       } else {
@@ -721,8 +838,13 @@ export class AppController {
       }
     } catch {
       this.steamChip = { text: '●  Ошибка Steam', color: P.RED, ok: false }
+      this.steamState = { available: true, accounts: [], activeId: '', running: false }
     }
     this.pushSnapshot()
+  }
+
+  async refreshSteamState(): Promise<void> {
+    await this.updateSteamState()
   }
 
   // ------------------------------------------------------------------
@@ -1145,7 +1267,7 @@ export class AppController {
             'warn'
           )
         }
-        if (steamSwitched) void this.updateSteamChip()
+        if (steamSwitched) void this.updateSteamState()
       }
       const api = this.prepareAuth()
       const cfg = this.cfg
@@ -1192,6 +1314,7 @@ export class AppController {
       this.runningPid = proc.pid
       this.runningLogin = updated.login
       this.runningViaSteam = false
+      this.runningSteamId = ''
       this.steamLaunchDeadline = 0
       this.startMonitor(install)
       this.setStatus(`Запускаю ${profileName(updated)}…`, P.YELLOW)
@@ -1313,6 +1436,7 @@ export class AppController {
 
     this.busy = true
     this.busyAction = 'steam'
+    this.busySteamId = target.steamid
     this.setStatus(`Запускаю ${profileName(profile)} через Steam…`, P.YELLOW)
     this.selectProfileState(profile.login)
     this.log(
@@ -1340,15 +1464,159 @@ export class AppController {
       this.runningPid = null
       this.runningLogin = updated.login
       this.runningViaSteam = true
+      this.runningSteamId = target.steamid
       this.steamLaunchDeadline = Date.now() + STEAM_LAUNCH_GRACE_MS
       this.startMonitor(install)
       this.setStatus(`Запускаю ${profileName(updated)} через Steam…`, P.YELLOW)
       this.log('STALZONE запускается через Steam. Вход EXBO не требуется.', 'ok')
-      void this.updateSteamChip()
+      void this.updateSteamState()
       this.finishBusy()
     } catch (exc) {
       this.busy = false
       this.busyAction = ''
+      this.busySteamId = ''
+      const message = friendlyError(exc)
+      this.pushSnapshot()
+      this.log(`Не удалось запустить игру через Steam: ${message}`, 'error')
+      this.setStatus('Не удалось запустить игру через Steam', P.RED)
+      await this.dialogs.error(APP_DISPLAY_NAME, message)
+    }
+  }
+
+  /**
+   * Launch STALZONE through Steam under a specific saved Steam account.
+   * Used by the Steam cards in the accounts sidebar.
+   */
+  async playSteamAccount(steamid: string): Promise<void> {
+    if (this.busy) return
+    if (!this.install || !this.install.isValid()) {
+      this.install = detectGame(this.cfg)
+    }
+    if (!this.install) {
+      await this.dialogs.error(
+        APP_DISPLAY_NAME,
+        'Папка игры STALZONE не найдена.\n\nОткройте «Настройки» и укажите папку, в которой есть bin_ru и assets.'
+      )
+      return
+    }
+    const install = this.install
+    const running = findGamePids(install.root)
+    if (running.length && !this.cfg.allow_multiple_instances) {
+      if (this.cfg.confirm_before_close) {
+        const ok = await this.dialogs.confirm(
+          APP_DISPLAY_NAME,
+          'Клиент STALZONE уже запущен. Закрыть его и запустить через Steam?'
+        )
+        if (!ok) return
+      }
+      this.log('Закрываю запущенную игру перед запуском через Steam…', 'warn')
+      await killGameProcesses(install.root)
+      this.clearRunningState()
+      this.pushSnapshot()
+    }
+
+    if (!steam.available()) {
+      const message =
+        'Steam не найден на этом компьютере.\n\nУстановите и запустите Steam, чтобы играть через Steam.'
+      this.log('Steam не найден на этом компьютере.', 'warn')
+      await this.dialogs.error(APP_DISPLAY_NAME, message)
+      return
+    }
+
+    let accounts: SteamAccount[]
+    let active: SteamAccount | null
+    try {
+      accounts = await steam.readAccounts()
+      active = accounts.length ? await steam.activeAccount(accounts) : null
+    } catch (exc) {
+      const message = `Не удалось прочитать аккаунты Steam.\n\n${friendlyError(exc)}`
+      this.log(`Steam: ${friendlyError(exc)}`, 'warn')
+      await this.dialogs.error(APP_DISPLAY_NAME, message)
+      return
+    }
+
+    const target = steam.accountById(steamid, accounts) ?? null
+    if (target === null) {
+      const message = 'Этот Steam-аккаунт больше не сохранён в Steam.'
+      this.log(`Steam: ${message}`, 'warn')
+      await this.dialogs.error(APP_DISPLAY_NAME, message)
+      return
+    }
+
+    const steamRunning = steam.isRunning()
+    const sameAccount = active !== null && active.steamid === target.steamid
+    let switchId = ''
+    if (!steamRunning || !sameAccount) {
+      if (steamRunning) {
+        const appid = steam.runningAppId()
+        const extra = appid
+          ? `\n\nЗапущена игра Steam (appid ${appid}); она будет закрыта.`
+          : ''
+        if (!this.cfg.auto_switch_steam || appid) {
+          const ok = await this.dialogs.confirm(
+            APP_DISPLAY_NAME,
+            `Переключить Steam на аккаунт ${steam.steamAccountLabel(target)}?\n\nSteam будет перезапущен.${extra}`
+          )
+          if (!ok) {
+            this.log('Запуск через Steam отменён: смена Steam-аккаунта отклонена.', 'warn')
+            return
+          }
+        }
+      }
+      switchId = target.steamid
+    }
+
+    const bound = this.profiles.all().find((profile) => profile.steam_id === target.steamid) ?? null
+    this.busy = true
+    this.busyAction = 'steam'
+    this.busySteamId = target.steamid
+    this.setStatus(
+      `Запускаю ${steam.steamAccountDisplayName(target)} через Steam…`,
+      P.YELLOW
+    )
+    this.log(
+      `Запускаю STALZONE через Steam под Steam-аккаунтом ${steam.steamAccountLabel(target)}…`,
+      'info'
+    )
+
+    try {
+      if (switchId) {
+        this.log('Steam: переключаю аккаунт…', 'info')
+        await steam.switchAccount(switchId, (message) =>
+          this.log('Steam: ' + message, 'info')
+        )
+      } else {
+        this.log(`Steam: используется ${steam.steamAccountLabel(target)}.`, 'info')
+      }
+      if (bound) {
+        const updated = cloneProfile(bound)
+        updated.last_used = utcNow()
+        this.profiles.upsert(updated)
+        this.cfgStore.update({ last_profile: updated.login })
+        this.cfg = this.cfgStore.config
+      }
+      await steam.launchViaSteam(steam.STALZONE_STEAM_APP_ID, (message) =>
+        this.log('Steam: ' + message, 'info')
+      )
+      this.runningPid = null
+      this.runningLogin = bound ? bound.login : ''
+      this.runningViaSteam = true
+      this.runningSteamId = target.steamid
+      this.steamLaunchDeadline = Date.now() + STEAM_LAUNCH_GRACE_MS
+      this.startMonitor(install)
+      this.setStatus(
+        bound
+          ? `Запускаю ${profileName(bound)} через Steam…`
+          : `Запускаю ${steam.steamAccountDisplayName(target)} через Steam…`,
+        P.YELLOW
+      )
+      this.log('STALZONE запускается через Steam. Вход EXBO не требуется.', 'ok')
+      void this.updateSteamState()
+      this.finishBusy()
+    } catch (exc) {
+      this.busy = false
+      this.busyAction = ''
+      this.busySteamId = ''
       const message = friendlyError(exc)
       this.pushSnapshot()
       this.log(`Не удалось запустить игру через Steam: ${message}`, 'error')
@@ -1360,6 +1628,7 @@ export class AppController {
   private finishBusy(): void {
     this.busy = false
     this.busyAction = ''
+    this.busySteamId = ''
     this.pushSnapshot()
   }
 
@@ -1367,6 +1636,7 @@ export class AppController {
     this.runningPid = null
     this.runningLogin = ''
     this.runningViaSteam = false
+    this.runningSteamId = ''
     this.steamLaunchDeadline = 0
   }
 
@@ -2270,24 +2540,10 @@ export class AppController {
   }
 
   async getSteamDialogState(): Promise<SteamDialogState> {
-    if (!steam.available()) {
-      return { available: false, accounts: [], activeId: '', running: false }
-    }
-    const accounts = steam.sortedAccounts(await steam.readAccounts())
-    const active = accounts.length ? await steam.activeAccount(accounts) : null
-    const running = steam.isRunning()
-    const views: SteamAccountView[] = accounts.map((account) => ({
-      ...account,
-      label: steam.steamAccountLabel(account),
-      display_name: steam.steamAccountDisplayName(account),
-      initials: steam.steamAccountInitials(account)
-    }))
-    return {
-      available: true,
-      accounts: views,
-      activeId: active ? active.steamid : '',
-      running
-    }
+    const state = await this.readSteamState()
+    this.steamState = state
+    this.pushSnapshot()
+    return state
   }
 
   async steamSwitch(steamid: string): Promise<void> {
@@ -2296,18 +2552,18 @@ export class AppController {
     const label = account ? steam.steamAccountLabel(account) : steamid
     await steam.switchAccount(steamid, (message) => this.log('Steam: ' + message, 'info'))
     this.log(`Steam: переключён на ${label}.`, 'ok')
-    await this.updateSteamChip()
+    await this.updateSteamState()
   }
 
   async steamPrepareLogin(): Promise<void> {
     await steam.prepareLogin((message) => this.log('Steam: ' + message, 'info'))
     this.log('Steam: открыт экран входа.', 'info')
-    await this.updateSteamChip()
+    await this.updateSteamState()
   }
 
   async steamOpenMain(): Promise<void> {
     await steam.openSteam((message) => this.log('Steam: ' + message, 'info'))
-    await this.updateSteamChip()
+    await this.updateSteamState()
   }
 
   async steamLink(login: string, steamid: string | null): Promise<SteamLinkResult> {
@@ -2385,6 +2641,70 @@ export class AppController {
     const autoCheckUpdates =
       typeof input.auto_check_updates === 'boolean' ? input.auto_check_updates : oldAutoCheck
 
+    const unlocked = this.rewardsStore.getUnlocked()
+    const theme = typeof input.theme === 'string' && input.theme ? input.theme : oldCfg.theme
+    if (!isKnownThemeId(theme)) throw new Error('Неизвестная тема оформления.')
+    if (theme !== oldCfg.theme && !isCosmeticUnlocked(theme, unlocked)) {
+      throw new Error('Эта тема ещё не открыта в календаре «Январская вахта».')
+    }
+
+    const background =
+      typeof input.background === 'string' && input.background
+        ? input.background
+        : oldCfg.background
+    if (background !== oldCfg.background) {
+      if (background !== 'theme') {
+        const customId = parseCustomBackgroundValue(background)
+        if (customId) {
+          if (!this.cfg.custom_backgrounds.some((entry) => entry.id === customId)) {
+            throw new Error('Выбранный фон не найден. Загрузите его заново.')
+          }
+        } else if (!isKnownBackgroundId(background)) {
+          throw new Error('Неизвестный фон оформления.')
+        } else if (!isCosmeticUnlocked(background, unlocked)) {
+          throw new Error('Этот фон ещё не открыт в календаре «Январская вахта».')
+        }
+      }
+    } else if (background !== 'theme' && !parseCustomBackgroundValue(background)) {
+      if (!isKnownBackgroundId(background)) throw new Error('Неизвестный фон оформления.')
+    }
+
+    const snowEffect =
+      typeof input.snow_effect === 'string' ? input.snow_effect : oldCfg.snow_effect
+    if (snowEffect !== '' && !isKnownSnowfallId(snowEffect)) {
+      throw new Error('Неизвестный эффект снега.')
+    }
+    if (snowEffect !== oldCfg.snow_effect && snowEffect !== '') {
+      if (!isCosmeticUnlocked(snowEffect, unlocked)) {
+        throw new Error('Этот эффект снега ещё не открыт в календаре «Январская вахта».')
+      }
+    }
+
+    const oldSelection = this.rewardsStore.getSelection()
+    const frame = typeof input.frame === 'string' ? input.frame : oldSelection.frame
+    if (frame !== '' && !isKnownFrameId(frame)) throw new Error('Неизвестная рамка аватара.')
+    if (frame !== oldSelection.frame && frame !== '' && !isCosmeticUnlocked(frame, unlocked)) {
+      throw new Error('Эта рамка ещё не открыта в календаре «Январская вахта».')
+    }
+    const title = typeof input.title === 'string' ? input.title : oldSelection.title
+    if (title !== '' && !isKnownTitleId(title)) throw new Error('Неизвестный титул.')
+    if (title !== oldSelection.title && title !== '' && !isCosmeticUnlocked(title, unlocked)) {
+      throw new Error('Этот титул ещё не открыт в календаре «Январская вахта».')
+    }
+
+    const bgDim =
+      typeof input.bg_dim === 'number' ? clampInt(input.bg_dim, 0, 80, oldCfg.bg_dim) : oldCfg.bg_dim
+    const bgBlur =
+      typeof input.bg_blur === 'number'
+        ? clampInt(input.bg_blur, 0, 24, oldCfg.bg_blur)
+        : oldCfg.bg_blur
+    const bgMuted =
+      typeof input.bg_muted === 'boolean' ? input.bg_muted : Boolean(oldCfg.bg_muted)
+    const glassPanels =
+      typeof input.glass_panels === 'boolean'
+        ? input.glass_panels
+        : Boolean(oldCfg.glass_panels)
+
     this.cfgStore.update({
       game_root: gameRoot,
       launcher_root: launcherRoot,
@@ -2401,8 +2721,16 @@ export class AppController {
       storm_region: stormRegion,
       storm_enabled: stormEnabled,
       storm_notify: stormNotify,
-      auto_check_updates: autoCheckUpdates
+      auto_check_updates: autoCheckUpdates,
+      theme,
+      background,
+      bg_dim: bgDim,
+      bg_blur: bgBlur,
+      bg_muted: bgMuted,
+      glass_panels: glassPanels,
+      snow_effect: snowEffect
     })
+    this.rewardsStore.setSelection({ frame, title })
     this.cfg = this.cfgStore.config
     this.updateGameChip()
     if (emissionChanged) this.onEmissionSettingsChanged()
@@ -2413,6 +2741,70 @@ export class AppController {
     }
     this.log('Настройки сохранены.', 'ok')
     this.pushSnapshot()
+  }
+
+  // ------------------------------------------------------------------
+  // Custom backgrounds
+  // ------------------------------------------------------------------
+  async saveBackground(input: SaveBackgroundInput): Promise<CustomBackground[]> {
+    const bytes = toBytes(input && input.bytes)
+    const dims = validateCompressedBackground(bytes)
+    if (this.cfg.custom_backgrounds.length >= MAX_CUSTOM_BACKGROUNDS) {
+      throw new Error(`Можно хранить не больше ${MAX_CUSTOM_BACKGROUNDS} своих фонов. Удалите один из существующих.`)
+    }
+    const id = this.backgroundStore.newId()
+    this.backgroundStore.write(id, bytes)
+    const entry: CustomBackground = {
+      id,
+      name: sanitizeBackgroundName(input && input.name),
+      added_at: utcNow(),
+      width: dims.width,
+      height: dims.height,
+      bytes: bytes.byteLength,
+      suggested_dim: clampInt(input && input.suggested_dim, 0, 80, 0)
+    }
+    const entries = [...this.cfg.custom_backgrounds, entry]
+    try {
+      this.cfgStore.update({ custom_backgrounds: entries })
+    } catch (exc) {
+      this.backgroundStore.remove(id)
+      throw exc
+    }
+    this.cfg = this.cfgStore.config
+    this.log(`Свой фон «${entry.name}» добавлен.`, 'ok')
+    this.pushSnapshot()
+    return this.cfg.custom_backgrounds.map((item) => ({ ...item }))
+  }
+
+  async deleteBackground(id: string): Promise<CustomBackground[]> {
+    const cleanId = String(id || '').trim()
+    const entry = this.cfg.custom_backgrounds.find((item) => item.id === cleanId)
+    if (!entry) throw new Error('Такой фон не найден.')
+    const entries = this.cfg.custom_backgrounds.filter((item) => item.id !== cleanId)
+    const patch: Partial<Config> = { custom_backgrounds: entries }
+    if (this.cfg.background === `custom:${cleanId}`) patch.background = 'theme'
+    try {
+      this.cfgStore.update(patch)
+    } catch (exc) {
+      throw exc
+    }
+    try {
+      this.backgroundStore.remove(cleanId)
+    } catch {
+      // The config no longer references the file; orphan cleanup retries at startup.
+    }
+    this.cfg = this.cfgStore.config
+    this.log(`Свой фон «${entry.name}» удалён.`, 'info')
+    this.pushSnapshot()
+    return this.cfg.custom_backgrounds.map((item) => ({ ...item }))
+  }
+
+  async getBackgroundImage(id: string): Promise<Uint8Array> {
+    const cleanId = String(id || '').trim()
+    if (!this.cfg.custom_backgrounds.some((item) => item.id === cleanId)) {
+      throw new Error('Такой фон не найден.')
+    }
+    return this.backgroundStore.read(cleanId)
   }
 
   // ------------------------------------------------------------------

@@ -25,6 +25,7 @@ import {
   activeAccount,
   escapeVdf,
   dumpVdf,
+  isRunning,
   launchViaSteam,
   loginusersFile,
   openSteam,
@@ -293,6 +294,40 @@ describe('Steam discovery and readAccounts', () => {
     const missingUsers = makeFixture('"Other" { "x" "1" }')
     useFixture(missingUsers)
     await expect(readAccounts(1)).rejects.toThrow(/Не удалось прочитать аккаунты Steam/)
+  })
+
+  it('uses an isolated EXBOSWITCH_STEAM_HOME fixture instead of the host Steam', async () => {
+    const fixture = makeFixture()
+    writeFile(path.join(fixture.dir, 'config', 'AutoLoginUser.txt'), 'demo_steam\n')
+    const previous = process.env.EXBOSWITCH_STEAM_HOME
+    process.env.EXBOSWITCH_STEAM_HOME = fixture.dir
+    try {
+      expect(steamExe()).toBe(fixture.exe)
+      expect(loginusersFile()).toBe(fixture.vdf)
+      expect(isRunning()).toBe(true)
+      expect(runningAppId()).toBe(0)
+      expect((await activeAccount(await readAccounts(1)))?.steamid).toBe('76561198000000001')
+      expect(mockReadString).not.toHaveBeenCalled()
+    } finally {
+      if (previous === undefined) delete process.env.EXBOSWITCH_STEAM_HOME
+      else process.env.EXBOSWITCH_STEAM_HOME = previous
+    }
+  })
+
+  it('reports no Steam when the EXBOSWITCH_STEAM_HOME fixture has no executable', () => {
+    const dir = makeTempDir('exboswitch-steam-missing-')
+    dirs.push(dir)
+    const previous = process.env.EXBOSWITCH_STEAM_HOME
+    process.env.EXBOSWITCH_STEAM_HOME = path.join(dir, 'missing')
+    try {
+      expect(steamExe()).toBeNull()
+      expect(loginusersFile()).toBeNull()
+      expect(isRunning()).toBe(false)
+      expect(runningAppId()).toBe(0)
+    } finally {
+      if (previous === undefined) delete process.env.EXBOSWITCH_STEAM_HOME
+      else process.env.EXBOSWITCH_STEAM_HOME = previous
+    }
   })
 })
 

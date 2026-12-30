@@ -1,19 +1,24 @@
 /** Electron main entry: window, IPC handlers and controller lifecycle. */
 import path from 'node:path'
+import type { IpcMainInvokeEvent } from 'electron'
 import { BrowserWindow, Menu, app, dialog, ipcMain, nativeTheme, shell } from 'electron'
 import { APP_DISPLAY_NAME } from '../shared/types'
 import type {
   AddPasswordInput,
   AddSessionInput,
   AppSnapshot,
+  BackgroundSource,
+  CustomBackground,
   EditProfileInput,
   ExternalLinkKind,
   IpcResult,
+  SaveBackgroundInput,
   SettingsInput,
   UpdateView
 } from '../shared/types'
 import { AppController } from './controller'
 import type { ControllerDialogs } from './controller'
+import { readBackgroundSource } from './backgrounds'
 import { friendlyError } from './errors'
 import { configureRuntimePaths, resourcePath } from './paths'
 import { resolveInstallTarget } from './updater'
@@ -50,11 +55,50 @@ function handle<T>(channel: string, fn: (...args: any[]) => T | Promise<T>): voi
   })
 }
 
+function trustedWindow(event: IpcMainInvokeEvent): BrowserWindow | null {
+  const win = mainWindow
+  if (!win || win.isDestroyed()) return null
+  if (event.sender !== win.webContents) return null
+  if (!event.senderFrame || event.senderFrame !== win.webContents.mainFrame) return null
+  return win
+}
+
+function registerWindowIpc(): void {
+  const windowHandle = <T>(channel: string, fn: (win: BrowserWindow) => T | Promise<T>): void => {
+    ipcMain.handle(channel, async (event): Promise<IpcResult<T>> => {
+      const win = trustedWindow(event)
+      if (!win) return { ok: false, error: 'Доступ запрещён' }
+      try {
+        const value = await fn(win)
+        return { ok: true, value }
+      } catch (exc) {
+        return { ok: false, error: friendlyError(exc) }
+      }
+    })
+  }
+
+  windowHandle<void>('window:minimize', (win) => {
+    win.minimize()
+  })
+  windowHandle<boolean>('window:toggleMaximize', (win) => {
+    const next = !win.isMaximized()
+    if (next) win.maximize()
+    else win.unmaximize()
+    return next
+  })
+  windowHandle<void>('window:close', (win) => {
+    win.close()
+  })
+  windowHandle<boolean>('window:isMaximized', (win) => win.isMaximized())
+}
+
 function registerIpc(): void {
   const ctrl = (): AppController => {
     if (!controller) throw new Error('Приложение ещё не готово')
     return controller
   }
+
+  registerWindowIpc()
 
   handle<AppSnapshot>('api:getSnapshot', () => ctrl().getSnapshot())
   handle<void>('api:selectProfile', (login: string) => ctrl().selectProfile(login))
@@ -63,6 +107,7 @@ function registerIpc(): void {
   handle<void>('api:playSelected', () => ctrl().playSelected())
   handle<void>('api:playProfile', (login: string) => ctrl().playProfile(login))
   handle<void>('api:playViaSteam', (login: string) => ctrl().playViaSteam(login))
+  handle<void>('api:playSteamAccount', (steamid: string) => ctrl().playSteamAccount(steamid))
   handle<void>('api:stopGame', () => ctrl().stopGame())
   handle<void>('api:importCurrentAccount', () => ctrl().importCurrentAccount())
   handle<void>('api:clearLog', () => ctrl().clearLog())
@@ -95,6 +140,23 @@ function registerIpc(): void {
     if (result.canceled || !result.filePaths.length) return null
     return result.filePaths[0]
   })
+  handle<BackgroundSource | null>('api:pickBackgroundImage', async () => {
+    const result = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+      title: 'Выберите изображение для фона',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Изображения', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'] },
+        { name: 'Все файлы', extensions: ['*'] }
+      ]
+    })
+    if (result.canceled || !result.filePaths.length) return null
+    return readBackgroundSource(result.filePaths[0])
+  })
+  handle<CustomBackground[]>('api:saveBackground', (input: SaveBackgroundInput) =>
+    ctrl().saveBackground(input)
+  )
+  handle<CustomBackground[]>('api:deleteBackground', (id: string) => ctrl().deleteBackground(id))
+  handle<Uint8Array>('api:getBackgroundImage', (id: string) => ctrl().getBackgroundImage(id))
   handle<string | null>('api:detectGameFolder', () => ctrl().detectGameFolder())
   handle('api:recomputeHwid', () => ctrl().recomputeHwid())
   handle('api:refreshEmission', () => ctrl().refreshEmission())
@@ -161,6 +223,7 @@ function createWindow(): void {
     minWidth: 1024,
     minHeight: 680,
     show: false,
+    frame: false,
     title: `${APP_DISPLAY_NAME} — STALZONE`,
     backgroundColor: '#0e0f12',
     autoHideMenuBar: true,
@@ -176,6 +239,18 @@ function createWindow(): void {
   Menu.setApplicationMenu(null)
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show()
+  })
+  const sendMaximized = (win: BrowserWindow, value: boolean): void => {
+    if (!win.isDestroyed()) win.webContents.send('window:maximized-changed', value)
+  }
+  mainWindow.on('maximize', () => {
+    if (mainWindow) sendMaximized(mainWindow, true)
+  })
+  mainWindow.on('unmaximize', () => {
+    if (mainWindow) sendMaximized(mainWindow, false)
+  })
+  mainWindow.on('focus', () => {
+    void controller?.refreshSteamState()
   })
   mainWindow.on('closed', () => {
     mainWindow = null

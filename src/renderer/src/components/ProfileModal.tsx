@@ -15,7 +15,7 @@ import type {
   CharacterSummary,
   Config
 } from '../../../shared/types'
-import { Icon, Modal } from './ui'
+import { Icon, Modal, Spinner } from './ui'
 
 function errorText(exc: unknown): string {
   if (exc instanceof Error && exc.message) return exc.message
@@ -375,18 +375,14 @@ export function ProfileModal({
         Регион: {region.toUpperCase()} · eapi.stalzone.net
       </div>
       <div className="profile-foot-actions">
-        <button type="button" className="btn btn-ghost btn-compact" onClick={onOpenSettings}>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenSettings}>
           Настройки API
         </button>
-        <button type="button" className="btn btn-panel btn-compact" disabled={busy} onClick={refresh}>
-          {busy ? (
-            <span className="spinner" aria-hidden="true" />
-          ) : (
-            <Icon name="refresh" size={12} />
-          )}
+        <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={refresh}>
+          {busy ? <Spinner size={12} /> : <Icon name="refresh" size={12} />}
           Обновить
         </button>
-        <button type="button" className="btn btn-accent btn-compact" onClick={onClose}>
+        <button type="button" className="btn btn-primary btn-sm" onClick={onClose}>
           Закрыть
         </button>
       </div>
@@ -395,7 +391,7 @@ export function ProfileModal({
     <div className="profile-foot">
       <div className="profile-foot-info">Профиль персонажа STALZONE</div>
       <div className="profile-foot-actions">
-        <button type="button" className="btn btn-panel btn-compact" onClick={onClose}>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>
           Закрыть
         </button>
       </div>
@@ -407,8 +403,9 @@ export function ProfileModal({
       <Modal
         title="Профиль персонажа"
         subtitle="Клан, достижения и статистика через официальный STALZONE API"
+        icon="user"
+        size="md"
         onClose={onClose}
-        width={680}
         className="modal-profile"
         footer={footer}
       >
@@ -427,7 +424,7 @@ export function ProfileModal({
             персонажей — пользовательский токен (UserAuth). Если у токена нет нужных прав, API
             сообщит об этом.
           </p>
-          <button type="button" className="btn btn-accent" onClick={onOpenSettings}>
+          <button type="button" className="btn btn-primary" onClick={onOpenSettings}>
             Открыть настройки
           </button>
         </div>
@@ -439,8 +436,9 @@ export function ProfileModal({
     <Modal
       title="Профиль персонажа"
       subtitle="Клан, достижения и статистика через официальный STALZONE API"
+      icon="user"
+      size="xl"
       onClose={onClose}
-      width={920}
       className="modal-profile"
       footer={footer}
     >
@@ -461,7 +459,7 @@ export function ProfileModal({
         </div>
         <button
           type="submit"
-          className="btn btn-accent"
+          className="btn btn-primary"
           disabled={!query.trim() || profileState === 'loading'}
         >
           Найти
@@ -471,7 +469,7 @@ export function ProfileModal({
       <div className="profile-chars">
         {charactersState === 'loading' ? (
           <div className="profile-chars-note">
-            <span className="spinner" aria-hidden="true" />
+            <Spinner size={13} />
             Загружаю список ваших персонажей…
           </div>
         ) : null}
@@ -519,7 +517,7 @@ export function ProfileModal({
             <div className="profile-chars-error-text">{charactersError}</div>
             <button
               type="button"
-              className="btn btn-panel btn-compact"
+              className="btn btn-secondary btn-sm"
               onClick={() => void reloadCharacters()}
             >
               Повторить
@@ -530,7 +528,7 @@ export function ProfileModal({
 
       {profileState === 'loading' ? (
         <div className="profile-loading">
-          <span className="spinner" aria-hidden="true" />
+          <Spinner size={16} />
           <span>Загружаю профиль…</span>
         </div>
       ) : null}
@@ -546,14 +544,14 @@ export function ProfileModal({
             <div className="profile-error-actions">
               <button
                 type="button"
-                className="btn btn-panel btn-compact"
+                className="btn btn-secondary btn-sm"
                 onClick={() => void loadProfile(lookupQuery)}
               >
                 Повторить
               </button>
               <button
                 type="button"
-                className="btn btn-ghost btn-compact"
+                className="btn btn-ghost btn-sm"
                 onClick={onOpenSettings}
               >
                 Настройки API

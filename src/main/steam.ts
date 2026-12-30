@@ -32,6 +32,12 @@ function isFile(p: string): boolean {
   }
 }
 
+/** Isolated previews/tests can point Steam discovery at a fake root. */
+function steamHomeOverride(): string | null {
+  const value = (process.env.EXBOSWITCH_STEAM_HOME || '').trim()
+  return value ? path.resolve(value) : null
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -64,6 +70,17 @@ export function steamAccountInitials(account: SteamAccount): string {
 // ---------------------------------------------------------------------------
 
 function registryString(name: string, key = STEAM_KEY): string | null {
+  const override = steamHomeOverride()
+  if (override && key === STEAM_KEY) {
+    if (name !== 'AutoLoginUser') return null
+    try {
+      return (
+        fs.readFileSync(path.join(override, 'config', 'AutoLoginUser.txt'), 'utf8').trim() || null
+      )
+    } catch {
+      return null
+    }
+  }
   try {
     return readRegistryString(key, name, 'HKCU')
   } catch {
@@ -72,6 +89,11 @@ function registryString(name: string, key = STEAM_KEY): string | null {
 }
 
 export function steamExe(): string | null {
+  const override = steamHomeOverride()
+  if (override) {
+    const fake = path.join(override, 'steam.exe')
+    return isFile(fake) ? fake : null
+  }
   const candidates: string[] = []
   const rawExe = registryString('SteamExe')
   if (rawExe && rawExe.trim()) candidates.push(rawExe.trim().replace(/\//g, '\\'))
@@ -107,6 +129,7 @@ export function loginusersFile(): string | null {
 }
 
 export function isRunning(): boolean {
+  if (steamHomeOverride()) return steamExe() !== null
   try {
     return isProcessRunning('steam.exe')
   } catch {
@@ -115,6 +138,7 @@ export function isRunning(): boolean {
 }
 
 export function runningAppId(): number {
+  if (steamHomeOverride()) return 0
   try {
     const dword = readRegistryDword(STEAM_KEY, 'RunningAppID', 'HKCU')
     if (dword !== null) return dword

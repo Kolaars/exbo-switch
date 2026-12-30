@@ -2,7 +2,13 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { Config, Profile } from '../shared/types'
+import type { Config, CustomBackground, Profile } from '../shared/types'
+import {
+  isKnownBackgroundId,
+  isKnownSnowfallId,
+  isKnownThemeId,
+  parseCustomBackgroundValue
+} from '../shared/cosmetics'
 import * as dpapi from './dpapi'
 import { StoreError } from './errors'
 import { appDir, getRuntimePaths } from './paths'
@@ -207,6 +213,52 @@ export class ProfileStore {
   }
 }
 
+export const MAX_CUSTOM_BACKGROUNDS = 5
+export const MAX_BACKGROUND_BYTES = 25 * 1024 * 1024
+const CUSTOM_BACKGROUND_ID_RE = /^bg-[a-f0-9]{6,16}$/
+
+export function clampInt(value: unknown, min: number, max: number, fallback = min): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.round(n)))
+}
+
+function cleanBackgroundName(value: unknown): string {
+  const text = String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return (text || 'Мой фон').slice(0, 80)
+}
+
+function coerceCustomBackgrounds(value: unknown): CustomBackground[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set<string>()
+  const result: CustomBackground[] = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const raw = item as Record<string, unknown>
+    const id = String(raw.id ?? '').trim().toLowerCase()
+    if (!CUSTOM_BACKGROUND_ID_RE.test(id) || seen.has(id)) continue
+    const width = clampInt(raw.width, 1, 10000, 0)
+    const height = clampInt(raw.height, 1, 10000, 0)
+    const bytes = clampInt(raw.bytes, 1, MAX_BACKGROUND_BYTES, 0)
+    if (!width || !height || !bytes) continue
+    seen.add(id)
+    result.push({
+      id,
+      name: cleanBackgroundName(raw.name),
+      added_at: String(raw.added_at ?? '').slice(0, 40),
+      width,
+      height,
+      bytes,
+      suggested_dim: clampInt(raw.suggested_dim, 0, 80, 0)
+    })
+    if (result.length >= MAX_CUSTOM_BACKGROUNDS) break
+  }
+  return result
+}
+
 export function defaultConfig(): Config {
   return {
     game_root: '',
@@ -222,6 +274,13 @@ export function defaultConfig(): Config {
     confirm_before_close: false,
     auto_switch_steam: false,
     theme: 'dark',
+    background: 'theme',
+    custom_backgrounds: [],
+    bg_dim: 0,
+    bg_blur: 0,
+    bg_muted: false,
+    glass_panels: false,
+    snow_effect: '',
     last_profile: '',
     first_run_done: false,
     stalzone_token: '',
@@ -240,6 +299,7 @@ function coerceConfig(data: Record<string, unknown>): Config {
   const cfg = defaultConfig()
   const base = cfg as unknown as Record<string, unknown>
   for (const key of Object.keys(cfg)) {
+    if (key === 'custom_backgrounds') continue
     if (!(key in data) || data[key] === null || data[key] === undefined) continue
     const defaults = base[key]
     const value = data[key]
@@ -249,6 +309,7 @@ function coerceConfig(data: Record<string, unknown>): Config {
       base[key] = Number.isFinite(n) ? Math.trunc(n) : defaults
     } else base[key] = String(value)
   }
+  base.custom_backgrounds = coerceCustomBackgrounds(data.custom_backgrounds)
   return cfg
 }
 
@@ -283,6 +344,19 @@ export class ConfigStore {
     if (!cfg.stalzone_token) {
       cfg.stalzone_token = (process.env.STALZONE_TOKEN || '').trim()
     }
+    if (!isKnownThemeId(cfg.theme)) cfg.theme = 'dark'
+    const customIds = new Set(cfg.custom_backgrounds.map((item) => item.id))
+    if (cfg.background !== 'theme') {
+      const customId = parseCustomBackgroundValue(cfg.background)
+      if (customId) {
+        if (!customIds.has(customId)) cfg.background = 'theme'
+      } else if (!isKnownBackgroundId(cfg.background)) {
+        cfg.background = 'theme'
+      }
+    }
+    cfg.bg_dim = clampInt(cfg.bg_dim, 0, 80, 0)
+    cfg.bg_blur = clampInt(cfg.bg_blur, 0, 24, 0)
+    if (!isKnownSnowfallId(cfg.snow_effect)) cfg.snow_effect = ''
     cfg.emission_region = (cfg.emission_region || 'ru').trim().toLowerCase()
     cfg.storm_region = String(cfg.storm_region || '').trim().toLowerCase()
     if (cfg.storm_region !== 'ru' && cfg.storm_region !== 'eu') {

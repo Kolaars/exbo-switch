@@ -19,11 +19,14 @@
   "private": true,
   "scripts": {
     "dev": "electron-vite dev",
+    "todo:check": "node scripts/todo-check.mjs",
+    "prebuild": "node scripts/todo-check.mjs",
     "build": "electron-vite build",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "test:watch": "vitest",
+    "prepackage": "node scripts/todo-check.mjs --strict",
     "package": "electron-vite build && electron-builder --win portable --x64",
     "package:dir": "electron-vite build && electron-builder --win dir --x64"
   },

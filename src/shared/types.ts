@@ -48,6 +48,33 @@ export interface UpdateView {
 
 export type ExternalLinkKind = 'site' | 'github' | 'releases' | 'latest' | 'issues'
 
+export interface CustomBackground {
+  id: string
+  name: string
+  added_at: string
+  width: number
+  height: number
+  bytes: number
+  suggested_dim: number
+}
+
+export interface CosmeticState {
+  unlocked: string[]
+  frame: string
+  title: string
+}
+
+export interface BackgroundSource {
+  name: string
+  bytes: Uint8Array
+}
+
+export interface SaveBackgroundInput {
+  name: string
+  bytes: Uint8Array
+  suggested_dim: number
+}
+
 export interface Config {
   game_root: string
   launcher_root: string
@@ -62,6 +89,13 @@ export interface Config {
   confirm_before_close: boolean
   auto_switch_steam: boolean
   theme: string
+  background: string
+  custom_backgrounds: CustomBackground[]
+  bg_dim: number
+  bg_blur: number
+  bg_muted: boolean
+  glass_panels: boolean
+  snow_effect: string
   last_profile: string
   first_run_done: boolean
   stalzone_token: string
@@ -264,6 +298,10 @@ export interface AppSnapshot {
   endpointLabel: string
   storeError: string
   update: UpdateView
+  steam: SteamDialogState
+  runningSteamId: string
+  busySteamId: string
+  cosmetics: CosmeticState
 }
 
 export interface SteamAccountView extends SteamAccount {
@@ -310,6 +348,15 @@ export interface SettingsInput {
   storm_enabled: boolean
   storm_notify: boolean
   auto_check_updates: boolean
+  theme: string
+  background: string
+  bg_dim: number
+  bg_blur: number
+  bg_muted: boolean
+  glass_panels: boolean
+  snow_effect: string
+  frame: string
+  title: string
 }
 
 export interface AddPasswordInput {
@@ -360,12 +407,19 @@ export interface ExboSwitchApi {
   onState(callback: (snapshot: AppSnapshot) => void): () => void
   onShortcut(callback: (name: ShortcutName) => void): () => void
 
+  windowMinimize(): Promise<void>
+  windowToggleMaximize(): Promise<boolean>
+  windowClose(): Promise<void>
+  isWindowMaximized(): Promise<boolean>
+  onWindowMaximized(callback: (maximized: boolean) => void): () => void
+
   selectProfile(login: string): Promise<void>
   refreshSelected(): Promise<void>
   refreshProfile(login: string): Promise<void>
   playSelected(): Promise<void>
   playProfile(login: string): Promise<void>
   playViaSteam(login: string): Promise<void>
+  playSteamAccount(steamid: string): Promise<void>
   stopGame(): Promise<void>
   importCurrentAccount(): Promise<void>
   clearLog(): Promise<void>
@@ -385,6 +439,10 @@ export interface ExboSwitchApi {
   steamLink(login: string, steamid: string | null): Promise<SteamLinkResult>
 
   saveSettings(input: SettingsInput): Promise<void>
+  pickBackgroundImage(): Promise<BackgroundSource | null>
+  saveBackground(input: SaveBackgroundInput): Promise<CustomBackground[]>
+  deleteBackground(id: string): Promise<CustomBackground[]>
+  getBackgroundImage(id: string): Promise<Uint8Array>
   pickDirectory(title: string, initial: string): Promise<string | null>
   detectGameFolder(): Promise<string | null>
   recomputeHwid(): Promise<HwidResult>

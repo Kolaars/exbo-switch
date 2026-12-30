@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { PALETTE as P } from '../../../shared/palette'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   Config,
+  CosmeticState,
   CurrentExboInfo,
   ExternalLinkKind,
   ProfileView,
@@ -10,11 +10,43 @@ import type {
   SteamDialogState,
   UpdateView
 } from '../../../shared/types'
-import { ConfirmDialog, Field, Icon, Modal, Select, StatusLine, Switch } from './ui'
+import {
+  CLASSIC_BACKGROUND_ID,
+  DEFAULT_THEME_ID,
+  FRAME_REWARDS,
+  SNOWFALL_REWARDS,
+  TITLE_REWARDS,
+  customBackgroundValue,
+  isCosmeticUnlocked,
+  parseCustomBackgroundValue,
+  rewardUnlockLabel
+} from '../../../shared/cosmetics'
+import {
+  BACKGROUNDS,
+  MAX_BACKGROUND_SOURCE_BYTES,
+  MAX_CUSTOM_BACKGROUND_COUNT,
+  backgroundById,
+  invalidateCustomBackgroundUrl,
+  loadCustomBackgroundUrl,
+  peekCustomBackgroundUrl,
+  prepareBackgroundJpeg
+} from '../backgrounds'
+import { THEMES, themeById, type ThemeDef } from '../themes'
+import {
+  ConfirmDialog,
+  Field,
+  Icon,
+  Modal,
+  Select,
+  Spinner,
+  StatusLine,
+  Switch,
+  type StatusTone
+} from './ui'
 
 interface LocalStatus {
   text: string
-  color: string
+  tone: StatusTone
 }
 
 function errorText(exc: unknown): string {
@@ -44,6 +76,12 @@ const NO_STEAM_CHOICE: SteamChoice = {
 // Add account
 // ---------------------------------------------------------------------------
 type AddTab = 'current' | 'password' | 'session'
+
+const ADD_TABS: Array<{ id: AddTab; label: string }> = [
+  { id: 'current', label: 'Текущий лаунчер' },
+  { id: 'password', label: 'Вход по паролю' },
+  { id: 'session', label: 'Импорт сессии' }
+]
 
 export function AddAccountModal({
   onClose,
@@ -87,29 +125,35 @@ export function AddAccountModal({
   const selectedSteamId = (): string | undefined =>
     choices.find((choice) => choice.value === steamValue)?.account?.steamid
 
+  const switchTab = (next: AddTab): void => {
+    if (working) return
+    setTab(next)
+    setStatus(null)
+  }
+
   const run = async (kind: AddTab): Promise<void> => {
     if (working) return
     let workingText = 'Проверяю сессию…'
     if (kind === 'current') {
       if (info && !info.ok) {
-        setStatus({ text: info.error || 'Аккаунт не найден.', color: P.RED })
+        setStatus({ text: info.error || 'Аккаунт не найден.', tone: 'error' })
         return
       }
       workingText = 'Проверяю текущую сессию…'
     } else if (kind === 'password') {
       if (!login.trim() || !password) {
-        setStatus({ text: 'Введите логин и пароль.', color: P.RED })
+        setStatus({ text: 'Введите логин и пароль.', tone: 'error' })
         return
       }
       workingText = 'Выполняю вход…'
     } else {
       if (!sessionLogin.trim() || !sessionToken.trim()) {
-        setStatus({ text: 'Введите логин и сессию.', color: P.RED })
+        setStatus({ text: 'Введите логин и сессию.', tone: 'error' })
         return
       }
     }
     setWorking(true)
-    setStatus({ text: workingText, color: P.YELLOW })
+    setStatus({ text: workingText, tone: 'warn' })
     try {
       const steamId = selectedSteamId()
       if (kind === 'current') {
@@ -133,7 +177,7 @@ export function AddAccountModal({
     } catch (exc) {
       if (!mounted.current) return
       setWorking(false)
-      setStatus({ text: errorText(exc), color: P.RED })
+      setStatus({ text: errorText(exc), tone: 'error' })
     }
   }
 
@@ -144,74 +188,76 @@ export function AddAccountModal({
     return `Логин:  ${info.login}\nСессия: ${info.sessionShort}${suffix}`
   })()
 
+  const primaryLabel =
+    tab === 'current'
+      ? 'Импортировать аккаунт'
+      : tab === 'password'
+        ? 'Войти и добавить'
+        : 'Проверить и добавить'
+
   return (
     <Modal
       title="Добавьте EXBO-аккаунт"
       subtitle="Все аккаунты используют одну установку Steam. Пароль необязателен и хранится только в зашифрованном виде."
+      icon="user"
+      size="md"
       onClose={onClose}
-      width={640}
       className="modal-add"
+      footer={
+        <>
+          <StatusLine status={status} />
+          <button type="button" className="btn btn-secondary" disabled={working} onClick={onClose}>
+            Отмена
+          </button>
+          <button
+            type="button"
+            className={`btn btn-primary${working ? ' busy' : ''}`}
+            disabled={working}
+            onClick={() => void run(tab)}
+          >
+            {working ? <Spinner size={14} /> : null}
+            {primaryLabel}
+          </button>
+        </>
+      }
     >
-      <div className="tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'current'}
-          className={`tab${tab === 'current' ? ' active' : ''}`}
-          disabled={working}
-          onClick={() => setTab('current')}
-        >
-          Текущий лаунчер
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'password'}
-          className={`tab${tab === 'password' ? ' active' : ''}`}
-          disabled={working}
-          onClick={() => setTab('password')}
-        >
-          Вход по паролю
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'session'}
-          className={`tab${tab === 'session' ? ' active' : ''}`}
-          disabled={working}
-          onClick={() => setTab('session')}
-        >
-          Импорт сессии
-        </button>
+      <div className="tabs" role="tablist" aria-label="Способ добавления аккаунта">
+        {ADD_TABS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === item.id}
+            className={`tab${tab === item.id ? ' active' : ''}`}
+            disabled={working}
+            onClick={() => switchTab(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
       </div>
 
       {tab === 'current' ? (
-        <div className="tab-panel">
+        <div className="tab-panel" role="tabpanel">
           <div className="tab-title">Импортировать аккаунт, под которым вы уже вошли</div>
           <p className="tab-text">
             Лаунчер прочитает EXBO_LOGIN и EXBO_SESSION из реестра официального лаунчера. Сам
             официальный лаунчер не изменяется.
           </p>
           <div className="info-box">{infoText}</div>
-          <button
-            type="button"
-            className="btn btn-accent"
-            disabled={working}
-            onClick={() => void run('current')}
-          >
-            Импортировать этот аккаунт
-          </button>
         </div>
       ) : null}
 
       {tab === 'password' ? (
         <form
           className="tab-panel"
+          role="tabpanel"
           onSubmit={(e) => {
             e.preventDefault()
             void run('password')
           }}
         >
+          <button type="submit" hidden aria-hidden="true" tabIndex={-1} />
           <Field label="Логин">
             <input
               className="input"
@@ -235,7 +281,7 @@ export function AddAccountModal({
               />
               <button
                 type="button"
-                className="btn btn-panel"
+                className="btn btn-secondary"
                 tabIndex={-1}
                 onClick={() => setShowPassword((v) => !v)}
               >
@@ -243,30 +289,31 @@ export function AddAccountModal({
               </button>
             </div>
           </Field>
-          <Switch
-            checked={remember}
-            disabled={working}
-            onChange={setRemember}
-            label="Запомнить пароль (шифрование Windows DPAPI)"
-          />
+          <div className="tab-switch">
+            <Switch
+              checked={remember}
+              disabled={working}
+              onChange={setRemember}
+              label="Запомнить пароль (шифрование Windows DPAPI)"
+            />
+          </div>
           <p className="field-hint tab-hint">
             Для аккаунтов с Google Authenticator или подтверждением по почте используйте импорт из
             официального лаунчера.
           </p>
-          <button type="submit" className="btn btn-accent" disabled={working}>
-            Войти и добавить
-          </button>
         </form>
       ) : null}
 
       {tab === 'session' ? (
         <form
           className="tab-panel"
+          role="tabpanel"
           onSubmit={(e) => {
             e.preventDefault()
             void run('session')
           }}
         >
+          <button type="submit" hidden aria-hidden="true" tabIndex={-1} />
           <div className="tab-title">Вставьте токен сессии EXBO</div>
           <p className="tab-text">
             Подходит для аккаунтов с 2FA: войдите один раз в официальный лаунчер, затем скопируйте
@@ -293,22 +340,22 @@ export function AddAccountModal({
               onChange={(e) => setSessionToken(e.target.value)}
             />
           </Field>
-          <button type="submit" className="btn btn-accent tab-submit" disabled={working}>
-            Проверить и добавить
-          </button>
         </form>
       ) : null}
 
-      <div className="steam-field">
-        <div className="steam-field-label">Steam-аккаунт</div>
+      <Field
+        className="steam-field"
+        label="Steam-аккаунт"
+        hint="Привязка необязательна — её можно изменить позже в редактировании профиля."
+      >
         <Select
           value={steamValue}
           onChange={setSteamValue}
+          ariaLabel="Steam-аккаунт"
           options={choices.map((choice) => ({ value: choice.value, label: choice.label }))}
           disabled={working}
         />
-      </div>
-      <StatusLine status={status} />
+      </Field>
     </Modal>
   )
 }
@@ -330,6 +377,7 @@ export function EditAccountModal({
   const [remember, setRemember] = useState(profile.remember_password)
   const [status, setStatus] = useState<LocalStatus | null>(null)
   const [working, setWorking] = useState(false)
+  const [confirmRemove, setConfirmRemove] = useState(false)
 
   useEffect(() => {
     void window.exboswitch
@@ -351,7 +399,10 @@ export function EditAccountModal({
   const save = async (): Promise<void> => {
     if (working) return
     if (remember && !password && !profile.has_password) {
-      setStatus({ text: 'Введите пароль, чтобы включить «Запомнить пароль».', color: P.RED })
+      setStatus({
+        text: 'Введите пароль, чтобы включить «Запомнить пароль».',
+        tone: 'error'
+      })
       return
     }
     setWorking(true)
@@ -369,7 +420,7 @@ export function EditAccountModal({
     } catch (exc) {
       if (!mounted.current) return
       setWorking(false)
-      setStatus({ text: errorText(exc), color: P.RED })
+      setStatus({ text: errorText(exc), tone: 'error' })
     }
   }
 
@@ -385,74 +436,96 @@ export function EditAccountModal({
     } catch (exc) {
       if (!mounted.current) return
       setWorking(false)
-      setStatus({ text: errorText(exc), color: P.RED })
+      setStatus({ text: errorText(exc), tone: 'error' })
     }
   }
 
   return (
-    <Modal
-      title={profile.name}
-      subtitle={profile.login}
-      onClose={onClose}
-      width={580}
-      className="modal-edit"
-    >
-      <Field label="Пароль (необязательно)">
-        <input
-          className="input"
-          type="password"
-          value={password}
-          disabled={working}
-          placeholder="Оставьте пустым, чтобы сохранить текущий пароль"
-          autoComplete="off"
-          onChange={(e) => setPassword(e.target.value)}
-        />
-      </Field>
-      <div className="switch-standalone">
-        <Switch
-          checked={remember}
-          disabled={working}
-          onChange={setRemember}
-          label="Запомнить пароль (шифрование Windows DPAPI)"
-        />
-      </div>
-      <Field
-        label="Steam-аккаунт"
-        hint="Steam переключается только при нажатии «Играть». Сохранённые аккаунты с запомненным входом переключаются без пароля."
+    <>
+      <Modal
+        title={profile.name}
+        subtitle={profile.login}
+        icon="edit"
+        size="md"
+        onClose={onClose}
+        className="modal-edit"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={working}
+              onClick={() => setConfirmRemove(true)}
+            >
+              <Icon name="trash" size={14} />
+              Удалить
+            </button>
+            <StatusLine status={status} />
+            <button
+              type="button"
+              className={`btn btn-primary${working ? ' busy' : ''}`}
+              disabled={working}
+              onClick={() => void save()}
+            >
+              {working ? <Spinner size={14} /> : null}
+              Сохранить
+            </button>
+          </>
+        }
       >
-        <Select
-          value={steamValue}
-          onChange={setSteamValue}
-          disabled={working}
-          options={
-            choices.length
-              ? choices.map((choice) => ({ value: choice.value, label: choice.label }))
-              : [{ value: '', label: 'Не привязывать Steam-аккаунт' }]
-          }
+        <Field label="Новый пароль (необязательно)">
+          <input
+            className="input"
+            type="password"
+            value={password}
+            disabled={working}
+            placeholder="Оставьте пустым, чтобы сохранить текущий пароль"
+            autoComplete="off"
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </Field>
+        <div className="switch-standalone">
+          <Switch
+            checked={remember}
+            disabled={working}
+            onChange={setRemember}
+            label="Запомнить пароль (шифрование Windows DPAPI)"
+          />
+        </div>
+        <Field
+          label="Steam-аккаунт"
+          hint="Steam переключается только при нажатии «Играть». Сохранённые аккаунты с запомненным входом переключаются без пароля."
+        >
+          <Select
+            value={steamValue}
+            onChange={setSteamValue}
+            disabled={working}
+            ariaLabel="Steam-аккаунт"
+            options={
+              choices.length
+                ? choices.map((choice) => ({ value: choice.value, label: choice.label }))
+                : [{ value: '', label: 'Не привязывать Steam-аккаунт' }]
+            }
+          />
+        </Field>
+      </Modal>
+
+      {confirmRemove ? (
+        <ConfirmDialog
+          title="Удалить аккаунт?"
+          message={`Профиль ${profile.name} (${profile.login}) будет удалён с этого компьютера. Сохранённая сессия и пароль будут стёрты.`}
+          confirmLabel="Удалить"
+          cancelLabel="Отмена"
+          danger
+          icon="trash"
+          onCancel={() => setConfirmRemove(false)}
+          onConfirm={() => {
+            setConfirmRemove(false)
+            void remove()
+          }}
         />
-      </Field>
-      <StatusLine status={status} />
-      <div className="dialog-actions">
-        <button
-          type="button"
-          className="btn btn-danger"
-          disabled={working}
-          onClick={() => void remove()}
-        >
-          <Icon name="trash" size={14} />
-          Удалить аккаунт
-        </button>
-        <span className="spacer" />
-        <button
-          type="button"
-          className="btn btn-accent"
-          disabled={working}
-          onClick={() => void save()}
-        >
-          Сохранить
-        </button>
-      </div>
-    </Modal>
+      ) : null}
+    </>
   )
 }
 
@@ -461,53 +534,102 @@ export function EditAccountModal({
 // ---------------------------------------------------------------------------
 const HELP_STEPS: Array<[string, string]> = [
   [
-    '1. Добавьте EXBO-аккаунт',
-    'Нажмите «+ Добавить аккаунт». Импортируйте текущий аккаунт из официального лаунчера, войдите по паролю или вставьте готовую сессию.'
+    'Добавьте EXBO-аккаунт',
+    'Нажмите «+ Добавить аккаунт» в сайдбаре. Импортируйте текущий аккаунт из официального лаунчера, войдите по паролю или вставьте готовую сессию.'
   ],
   [
-    '2. Выберите аккаунт',
-    'Слева показаны все ваши аккаунты. Нажмите на карточку — справа появится подробная информация и статус сессии.'
+    'Выберите аккаунт',
+    'Слева показаны все EXBO-аккаунты и сохранённые Steam-аккаунты. Нажмите на карточку — в нижнем доке появятся сведения о сессии, действия и журнал.'
   ],
   [
-    '3. Нажмите «Играть»',
-    'Лаунчер сам обновит сессию, при необходимости переключит Steam и запустит STALZONE. Повторный вход не нужен. Кнопка «Играть через Steam» запускает игру под вашим Steam-аккаунтом без входа EXBO.'
+    'Нажмите «Играть»',
+    'Лаунчер обновит сессию, при необходимости переключит Steam и запустит STALZONE. Повторный вход не нужен, а запущенный клиент закроется, если это включено в настройках.'
   ],
   [
-    '4. Смена аккаунта',
-    'Выберите другой аккаунт и снова нажмите «Играть». Запущенный клиент закроется, если это включено в настройках.'
+    'Steam-аккаунты',
+    'Сохранённые Steam-аккаунты находятся в разделе «Steam» слева. Кнопка запуска на карточке запускает игру под этим Steam-аккаунтом, а «Управление Steam» открывает окно для переключения, входа и привязки к EXBO-профилю.'
+  ],
+  [
+    'Профиль STALZONE',
+    'Кнопка «Профиль» в карточке аккаунта загружает персонажа, клан и статистику через официальный API. Для этого нужен токен API STALZONE в настройках.'
+  ],
+  [
+    'Темы и фоны',
+    'В «Настройки → Внешний вид» выбираются тема и фон, а также свой фон (JPG, PNG, WebP или BMP до 25 МБ). Свой фон обрабатывается и хранится только на этом компьютере.'
+  ],
+  [
+    'Календарь «Январская вахта»',
+    'С 1 по 31 января 2027 года по московскому времени открываются ежедневные награды: темы, фоны, рамки, титулы и снегопады. Забрать день можно онлайн, а полученная косметика работает и без сети.'
   ]
 ]
 
-const HELP_TIPS =
-  'Горячие клавиши: Enter — играть, F5 — обновить сессию, Ctrl+N — добавить аккаунт.\n' +
-  'Клик по значку Steam в шапке открывает переключение Steam-аккаунтов.\n' +
-  'Строка под шапкой показывает статус выброса (бури); клик по ней обновляет данные.\n' +
-  'Пароли и сессии хранятся зашифрованными в профиле Windows.'
+const HELP_SHORTCUTS: Array<{ label: string; keys: string[] }> = [
+  { label: 'Играть выбранным аккаунтом', keys: ['Enter'] },
+  { label: 'Обновить сессию', keys: ['F5'] },
+  { label: 'Добавить аккаунт', keys: ['Ctrl', 'N'] },
+  { label: 'Закрыть окно или меню', keys: ['Esc'] }
+]
+
+const HELP_NOTES: string[] = [
+  'Пароли и сессии EXBO хранятся зашифрованными через Windows DPAPI и не покидают этот компьютер.',
+  'Свой фон обрабатывается локально (до 2560×1440, без EXIF/GPS) и никуда не загружается.',
+  'Календарь наград запрашивает только анонимный идентификатор устройства на rewards.kolaars.ru — без почты и EXBO-сессии.'
+]
 
 export function HelpModal({ onClose }: { onClose: () => void }): React.JSX.Element {
   return (
     <Modal
       title="Как пользоваться"
+      subtitle="Основы работы, горячие клавиши и приватность"
+      icon="help"
+      size="lg"
       onClose={onClose}
-      width={620}
       className="modal-help"
       footer={
-        <div className="dialog-actions footer-actions">
-          <button type="button" className="btn btn-accent" onClick={onClose}>
+        <>
+          <span className="spacer" />
+          <button type="button" className="btn btn-primary" onClick={onClose}>
             Понятно
           </button>
-        </div>
+        </>
       }
     >
       <div className="help-steps">
-        {HELP_STEPS.map(([title, text]) => (
+        {HELP_STEPS.map(([title, text], index) => (
           <div className="help-step" key={title}>
-            <div className="help-step-title">{title}</div>
-            <div className="help-step-text">{text}</div>
+            <span className="help-step-num" aria-hidden="true">
+              {index + 1}
+            </span>
+            <div className="help-step-body">
+              <div className="help-step-title">{title}</div>
+              <div className="help-step-text">{text}</div>
+            </div>
           </div>
         ))}
       </div>
-      <div className="help-tips">{HELP_TIPS}</div>
+
+      <div className="help-section-title">Горячие клавиши</div>
+      <div className="help-shortcuts">
+        {HELP_SHORTCUTS.map((item) => (
+          <div className="help-shortcut" key={item.label}>
+            <span>{item.label}</span>
+            <span className="help-keys">
+              {item.keys.map((key) => (
+                <kbd key={key}>{key}</kbd>
+              ))}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      <div className="help-notes">
+        {HELP_NOTES.map((note) => (
+          <div className="help-note" key={note}>
+            <Icon name="info" size={13} />
+            <span>{note}</span>
+          </div>
+        ))}
+      </div>
     </Modal>
   )
 }
@@ -543,7 +665,7 @@ export function SteamModal({
           return next.accounts[0]?.steamid ?? ''
         })
       } catch (exc) {
-        if (mounted.current) setStatus({ text: errorText(exc), color: P.RED })
+        if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
       }
     },
     [mounted]
@@ -555,7 +677,6 @@ export function SteamModal({
 
   const accounts = state?.accounts ?? []
   const activeId = state?.activeId ?? ''
-  const running = state?.running ?? false
   const available = state?.available ?? false
   const selectedAccount = accounts.find((account) => account.steamid === selectedId) ?? null
 
@@ -563,14 +684,14 @@ export function SteamModal({
     if (!selectedAccount || busy) return
     const account = selectedAccount
     setBusy(true)
-    setStatus({ text: `Переключаю Steam на ${account.label}…`, color: P.YELLOW })
+    setStatus({ text: `Переключаю Steam на ${account.label}…`, tone: 'warn' })
     try {
       await window.exboswitch.steamSwitch(account.steamid)
       if (!mounted.current) return
-      setStatus({ text: `Steam переключён на ${account.label}.`, color: P.GREEN })
+      setStatus({ text: `Steam переключён на ${account.label}.`, tone: 'ok' })
       await reload(account.steamid)
     } catch (exc) {
-      if (mounted.current) setStatus({ text: errorText(exc), color: P.RED })
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
     } finally {
       if (mounted.current) setBusy(false)
     }
@@ -580,17 +701,17 @@ export function SteamModal({
     setConfirmAdd(false)
     if (busy) return
     setBusy(true)
-    setStatus({ text: 'Перезапускаю Steam на экране входа…', color: P.YELLOW })
+    setStatus({ text: 'Перезапускаю Steam на экране входа…', tone: 'warn' })
     try {
       await window.exboswitch.steamPrepareLogin()
       if (!mounted.current) return
       setStatus({
         text: 'Войдите в Steam, затем нажмите «Обновить». Новый аккаунт появится в списке.',
-        color: P.YELLOW
+        tone: 'warn'
       })
       await reload()
     } catch (exc) {
-      if (mounted.current) setStatus({ text: errorText(exc), color: P.RED })
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
     } finally {
       if (mounted.current) setBusy(false)
     }
@@ -599,14 +720,14 @@ export function SteamModal({
   const openSteam = async (): Promise<void> => {
     if (busy) return
     setBusy(true)
-    setStatus({ text: 'Открываю Steam…', color: P.YELLOW })
+    setStatus({ text: 'Открываю Steam…', tone: 'warn' })
     try {
       await window.exboswitch.steamOpenMain()
       if (!mounted.current) return
-      setStatus({ text: 'Окно Steam открыто.', color: P.GREEN })
+      setStatus({ text: 'Окно Steam открыто.', tone: 'ok' })
       await reload()
     } catch (exc) {
-      if (mounted.current) setStatus({ text: errorText(exc), color: P.RED })
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
     } finally {
       if (mounted.current) setBusy(false)
     }
@@ -632,10 +753,10 @@ export function SteamModal({
         selectedAccount.steamid
       )
       if (!mounted.current) return
-      setStatus({ text: result.message, color: P.GREEN })
+      setStatus({ text: result.message, tone: 'ok' })
       await reload(selectedAccount.steamid)
     } catch (exc) {
-      if (mounted.current) setStatus({ text: errorText(exc), color: P.RED })
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
     } finally {
       if (mounted.current) setBusy(false)
     }
@@ -653,111 +774,126 @@ export function SteamModal({
   }
 
   return (
-    <Modal
-      title="Steam-аккаунты"
-      subtitle="Выберите, под каким сохранённым аккаунтом входить в Steam. Сохранённые аккаунты переключаются без пароля; для нового нужен один обычный вход в Steam."
-      onClose={onClose}
-      width={600}
-      className="modal-steam"
-    >
-      <div className="steam-list">
-        {state === null ? (
-          <div className="steam-empty">Читаю Steam…</div>
-        ) : !available ? (
-          <div className="steam-empty">
-            {'Steam не найден на этом компьютере.\nУстановите и запустите Steam, чтобы управлять аккаунтами.'}
-          </div>
-        ) : accounts.length === 0 ? (
-          <div className="steam-empty">
-            {'Сохранённых Steam-аккаунтов пока нет.\nНажмите «Добавить аккаунт…» и войдите в Steam.'}
-          </div>
-        ) : (
-          accounts.map((account) => {
-            const isActive = account.steamid === activeId
-            const isSelected = account.steamid === selectedId
-            return (
-              <button
-                key={account.steamid}
-                type="button"
-                className={`steam-row${isSelected ? ' selected' : ''}${isActive ? ' active' : ''}`}
-                disabled={busy}
-                onClick={() => setSelectedId(account.steamid)}
-              >
-                <span className="steam-marker" aria-hidden="true" />
-                <span className={`steam-avatar${isActive ? ' active' : ''}`}>
-                  {account.initials}
-                </span>
-                <span className="steam-row-main">
-                  <span className="steam-row-name">{account.label}</span>
-                  {isActive ? <span className="steam-row-sub">текущий аккаунт Steam</span> : null}
-                </span>
-                {!running ? <span className="steam-tag">Steam закрыт</span> : null}
-              </button>
-            )
-          })
-        )}
-      </div>
-
-      <div className="steam-actions">
-        <button
-          type="button"
-          className="btn btn-accent btn-compact"
-          disabled={!selectedAccount || busy || !available}
-          onClick={() => void switchAccount()}
-        >
-          Переключить
-        </button>
-        <button
-          type="button"
-          className="btn btn-panel btn-compact"
-          disabled={busy || !available}
-          onClick={() => setConfirmAdd(true)}
-        >
-          Добавить аккаунт…
-        </button>
-        <button
-          type="button"
-          className="btn btn-panel btn-compact"
-          disabled={busy || !available}
-          onClick={() => void refresh()}
-        >
-          Обновить
-        </button>
-        <span className="spacer" />
-        <button
-          type="button"
-          className="btn btn-panel btn-compact"
-          disabled={busy || !available}
-          onClick={() => void openSteam()}
-        >
-          Открыть Steam
-        </button>
-      </div>
-
-      <button
-        type="button"
-        className="link-btn"
-        disabled={!linkEnabled || busy}
-        onClick={() => void link()}
+    <>
+      <Modal
+        title="Steam-аккаунты"
+        subtitle="Выберите, под каким сохранённым аккаунтом входить в Steam. Сохранённые аккаунты переключаются без пароля; для нового нужен один обычный вход в Steam."
+        icon="steam"
+        size="md"
+        onClose={onClose}
+        className="modal-steam"
+        footer={
+          <>
+            <StatusLine status={status} />
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
+              Закрыть
+            </button>
+          </>
+        }
       >
-        {linkLabel}
-      </button>
-      <StatusLine status={status} />
-      <div className="field-hint steam-hint">
-        Кнопка «Играть через Steam» на главном экране запускает STALZONE через Steam под
-        привязанным к выбранному профилю аккаунтом, а если он не привязан — под текущим активным
-        Steam-аккаунтом. Вход EXBO для этого не нужен.
-      </div>
+        <div className="steam-list" role="listbox" aria-label="Сохранённые Steam-аккаунты">
+          {state === null ? (
+            <div className="steam-empty">Читаю Steam…</div>
+          ) : !available ? (
+            <div className="steam-empty">
+              {'Steam не найден на этом компьютере.\nУстановите и запустите Steam, чтобы управлять аккаунтами.'}
+            </div>
+          ) : accounts.length === 0 ? (
+            <div className="steam-empty">
+              {'Сохранённых Steam-аккаунтов пока нет.\nНажмите «Добавить аккаунт…» и войдите в Steam.'}
+            </div>
+          ) : (
+            accounts.map((account) => {
+              const isActive = account.steamid === activeId
+              const isSelected = account.steamid === selectedId
+              return (
+                <button
+                  key={account.steamid}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`steam-row${isSelected ? ' selected' : ''}${isActive ? ' active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setSelectedId(account.steamid)}
+                >
+                  <span className="steam-marker" aria-hidden="true" />
+                  <span className={`steam-avatar${isActive ? ' active' : ''}`}>
+                    {account.initials}
+                  </span>
+                  <span className="steam-row-main">
+                    <span className="steam-row-name">{account.label}</span>
+                    {isActive ? <span className="steam-row-sub">текущий аккаунт Steam</span> : null}
+                  </span>
+                  {isActive ? <span className="steam-tag active">активный</span> : null}
+                </button>
+              )
+            })
+          )}
+        </div>
 
-      {confirmAdd ? (
-        <ConfirmDialog
-          title="Добавить ещё один Steam-аккаунт?"
-          message="Steam будет перезапущен и выполнит выход. Войдите в другой аккаунт, затем вернитесь сюда и нажмите «Обновить»."
-          onCancel={() => setConfirmAdd(false)}
-          onConfirm={() => void prepareLogin()}
-        />
-      ) : null}
-    </Modal>
+        <div className="steam-actions">
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={!selectedAccount || busy || !available}
+            onClick={() => void switchAccount()}
+          >
+            Переключить
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={busy || !available}
+            onClick={() => setConfirmAdd(true)}
+          >
+            <Icon name="plus" size={13} />
+            Добавить аккаунт…
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={busy || !available}
+            onClick={() => void refresh()}
+          >
+            <Icon name="refresh" size={12} />
+            Обновить
+          </button>
+          <span className="spacer" />
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={busy || !available}
+            onClick={() => void openSteam()}
+          >
+            <Icon name="external" size={12} />
+            Открыть Steam
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="link-btn"
+          disabled={!linkEnabled || busy}
+          onClick={() => void link()}
+        >
+          <Icon name="steam" size={14} />
+          {linkLabel}
+        </button>
+        <div className="field-hint steam-hint">
+          Запустить STALZONE через Steam можно кнопкой запуска на карточке Steam-аккаунта в левой
+          панели: при необходимости лаунчер сам переключит Steam. Вход EXBO для этого не нужен.
+        </div>
+
+        {confirmAdd ? (
+          <ConfirmDialog
+            title="Добавить ещё один Steam-аккаунт?"
+            message="Steam будет перезапущен и выполнит выход. Войдите в другой аккаунт, затем вернитесь сюда и нажмите «Обновить»."
+            onCancel={() => setConfirmAdd(false)}
+            onConfirm={() => void prepareLogin()}
+          />
+        ) : null}
+      </Modal>
+    </>
   )
 }
 
@@ -977,7 +1113,7 @@ export function UpdateModal({
         {showRelease && status === 'available' && !update.skipped ? (
           <button
             type="button"
-            className="btn btn-ghost btn-compact"
+            className="btn btn-ghost"
             disabled={busy}
             onClick={() => void skip()}
           >
@@ -990,7 +1126,7 @@ export function UpdateModal({
           <>
             <button
               type="button"
-              className="btn btn-panel"
+              className="btn btn-secondary"
               disabled={busy}
               onClick={() => void runCheck()}
             >
@@ -999,7 +1135,7 @@ export function UpdateModal({
             {canDownload ? (
               <button
                 type="button"
-                className="btn btn-accent"
+                className="btn btn-primary"
                 disabled={busy}
                 onClick={() => void download()}
               >
@@ -1009,7 +1145,7 @@ export function UpdateModal({
             ) : (
               <button
                 type="button"
-                className="btn btn-accent"
+                className="btn btn-primary"
                 onClick={() => openExternal('latest', setActionError)}
               >
                 <Icon name="external" size={13} />
@@ -1019,18 +1155,18 @@ export function UpdateModal({
           </>
         ) : null}
         {status === 'downloading' ? (
-          <button type="button" className="btn btn-panel" onClick={onClose}>
+          <button type="button" className="btn btn-secondary" onClick={onClose}>
             Свернуть
           </button>
         ) : null}
         {status === 'ready' ? (
           <>
-            <button type="button" className="btn btn-panel" disabled={busy} onClick={onClose}>
+            <button type="button" className="btn btn-secondary" disabled={busy} onClick={onClose}>
               Позже
             </button>
             <button
               type="button"
-              className="btn btn-accent"
+              className="btn btn-primary"
               disabled={busy}
               onClick={() => setConfirmInstall(true)}
             >
@@ -1040,8 +1176,8 @@ export function UpdateModal({
           </>
         ) : null}
         {status === 'installing' ? (
-          <button type="button" className="btn btn-accent" disabled>
-            <span className="spinner" aria-hidden="true" />
+          <button type="button" className="btn btn-primary" disabled>
+            <Spinner size={14} />
             Перезапуск…
           </button>
         ) : null}
@@ -1049,7 +1185,7 @@ export function UpdateModal({
           <>
             <button
               type="button"
-              className="btn btn-panel"
+              className="btn btn-secondary"
               onClick={() => openExternal('latest', setActionError)}
             >
               <Icon name="external" size={13} />
@@ -1057,12 +1193,12 @@ export function UpdateModal({
             </button>
             <button
               type="button"
-              className="btn btn-accent"
+              className="btn btn-primary"
               disabled={busy || updateBusy}
               onClick={() => void runCheck()}
             >
               {busy || status === 'checking' ? (
-                <span className="spinner" aria-hidden="true" />
+                <Spinner size={14} />
               ) : (
                 <Icon name="refresh" size={13} />
               )}
@@ -1081,8 +1217,9 @@ export function UpdateModal({
         subtitle={`Установлена версия ${update.currentVersion}${
           showRelease ? ` · Доступна версия ${update.latestVersion}` : ''
         }`}
+        icon={status === 'ready' ? 'check' : 'download'}
+        size="md"
         onClose={onClose}
-        width={620}
         className="modal-update"
         footer={footer}
       >
@@ -1102,7 +1239,7 @@ export function UpdateModal({
               </div>
               <button
                 type="button"
-                className="btn btn-panel btn-compact"
+                className="btn btn-secondary btn-sm"
                 onClick={() => openExternal('latest', setActionError)}
               >
                 <Icon name="external" size={12} />
@@ -1169,7 +1306,7 @@ export function UpdateModal({
         ) : (
           <div className="update-status-card">
             {status === 'checking' || busy ? (
-              <span className="spinner" aria-hidden="true" />
+              <Spinner size={18} />
             ) : (
               <span className={`update-status-dot status-${status}`} aria-hidden="true">
                 {status === 'up-to-date' ? <Icon name="check" size={13} /> : <Icon name="info" size={13} />}
@@ -1258,7 +1395,21 @@ export function AboutModal({
       : 'Проверка обновлений ещё не выполнялась.')
 
   return (
-    <Modal title="О программе" onClose={onClose} width={540} className="modal-about">
+    <Modal
+      title="О программе"
+      icon="info"
+      size="md"
+      onClose={onClose}
+      className="modal-about"
+      footer={
+        <>
+          <span className="spacer" />
+          <button type="button" className="btn btn-secondary" onClick={onClose}>
+            Закрыть
+          </button>
+        </>
+      }
+    >
       <div className="about-hero">
         <img className="about-logo" src="icon.ico" alt="" draggable={false} />
         <div className="about-hero-text">
@@ -1298,21 +1449,17 @@ export function AboutModal({
         </div>
         <div className="about-update-actions">
           {hasUpdate ? (
-            <button type="button" className="btn btn-accent btn-compact" onClick={onOpenUpdate}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={onOpenUpdate}>
               {update.status === 'ready' ? 'Установить' : 'Подробнее'}
             </button>
           ) : null}
           <button
             type="button"
-            className="btn btn-panel btn-compact"
+            className="btn btn-secondary btn-sm"
             disabled={checkingNow}
             onClick={() => void check()}
           >
-            {checkingNow ? (
-              <span className="spinner" aria-hidden="true" />
-            ) : (
-              <Icon name="refresh" size={12} />
-            )}
+            {checkingNow ? <Spinner size={12} /> : <Icon name="refresh" size={12} />}
             Проверить
           </button>
         </div>
@@ -1329,6 +1476,156 @@ export function AboutModal({
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
+export interface AppearancePatch {
+  theme?: string
+  background?: string
+  bg_dim?: number
+  bg_blur?: number
+  bg_muted?: boolean
+  glass_panels?: boolean
+  snow_effect?: string
+  frame?: string
+  title?: string
+}
+
+function useCustomBackgroundUrl(id: string | null): string {
+  const [state, setState] = useState<{ id: string; url: string } | null>(() => {
+    if (!id) return null
+    const cached = peekCustomBackgroundUrl(id)
+    return cached ? { id, url: cached } : null
+  })
+
+  useEffect(() => {
+    if (!id) {
+      setState(null)
+      return
+    }
+    let alive = true
+    const cached = peekCustomBackgroundUrl(id)
+    if (cached) {
+      setState({ id, url: cached })
+      return
+    }
+    void loadCustomBackgroundUrl(id)
+      .then((url) => {
+        if (alive) setState({ id, url })
+      })
+      .catch(() => undefined)
+    return () => {
+      alive = false
+    }
+  }, [id])
+
+  return state && state.id === id ? state.url : ''
+}
+
+function ThemeCardSwatch({ theme }: { theme: ThemeDef }): React.JSX.Element {
+  return (
+    <span
+      className="theme-card-swatch"
+      style={
+        {
+          background: `linear-gradient(135deg, ${theme.preview.bg} 0%, ${theme.preview.bgSoft} 55%, ${theme.preview.panel} 100%)`,
+          '--theme-line': theme.preview.line
+        } as React.CSSProperties
+      }
+    >
+      <span className="theme-card-accent" style={{ background: theme.preview.accent }} />
+      <span className="theme-card-line" />
+      <span className="theme-card-line short" />
+    </span>
+  )
+}
+
+function CustomBackgroundThumb({ id }: { id: string }): React.JSX.Element {
+  const url = useCustomBackgroundUrl(id)
+  return (
+    <span
+      className="bg-card-thumb"
+      style={url ? { backgroundImage: `url("${url}")` } : undefined}
+    >
+      {url ? null : <Icon name="image" size={16} />}
+    </span>
+  )
+}
+
+function backgroundDisplayName(name: string): string {
+  const base = String(name || '')
+    .replace(/\.[^.]+$/, '')
+    .trim()
+  return base || 'Мой фон'
+}
+
+function previewFilter(blur: number, muted: boolean): string | undefined {
+  const parts: string[] = []
+  if (blur > 0) parts.push(`blur(${blur}px)`)
+  if (muted) parts.push('saturate(0.5)', 'brightness(0.85)')
+  return parts.length ? parts.join(' ') : undefined
+}
+
+function AppearancePreviewTile({
+  themeId,
+  backgroundImage,
+  backgroundColor,
+  bgDim,
+  bgBlur,
+  bgMuted,
+  snow,
+  frame,
+  title,
+  caption
+}: {
+  themeId: string
+  backgroundImage: string
+  backgroundColor: string
+  bgDim: number
+  bgBlur: number
+  bgMuted: boolean
+  snow: string
+  frame: string
+  title: string
+  caption: string
+}): React.JSX.Element {
+  const titleReward = title ? TITLE_REWARDS.find((reward) => reward.id === title) : undefined
+  return (
+    <div className="appearance-preview" data-theme={themeId}>
+      <div
+        className="appearance-preview-bg"
+        style={{
+          backgroundImage: backgroundImage || undefined,
+          backgroundColor,
+          filter: previewFilter(bgBlur, bgMuted)
+        }}
+      />
+      <div className="appearance-preview-dim" style={{ opacity: bgDim / 100 }} />
+      <div className="appearance-preview-scrim" />
+      <div className="appearance-preview-content">
+        <div className="appearance-preview-top">
+          <span className="appearance-preview-caption">{caption}</span>
+          {snow ? <Icon name="snowflake" size={13} /> : null}
+        </div>
+        <div className="appearance-preview-panel">
+          <span
+            className="avatar avatar-sm avatar-active"
+            data-frame={frame || undefined}
+          >
+            Д
+          </span>
+          <div className="appearance-preview-names">
+            <span className="appearance-preview-name">Демо-аккаунт</span>
+            {titleReward ? (
+              <span className="detail-title" data-title={titleReward.id}>
+                {titleReward.name}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        <div className="appearance-preview-dock" />
+      </div>
+    </div>
+  )
+}
+
 const ENDPOINTS = ['https://launcher.stalcraft.net', 'https://launcher.stalcraftx.ru']
 const EMISSION_REGIONS = ['ru', 'eu', 'na', 'sea', 'nea']
 const STORM_REGIONS = ['ru', 'eu']
@@ -1353,9 +1650,18 @@ interface SettingsForm {
   storm_enabled: boolean
   storm_notify: boolean
   auto_check_updates: boolean
+  theme: string
+  background: string
+  bg_dim: number
+  bg_blur: number
+  bg_muted: boolean
+  glass_panels: boolean
+  snow_effect: string
+  frame: string
+  title: string
 }
 
-function initialForm(cfg: Config, installRoot: string): SettingsForm {
+function initialForm(cfg: Config, installRoot: string, cosmetics: CosmeticState): SettingsForm {
   const emissionRegion = (cfg.emission_region || 'ru').trim().toLowerCase()
   const normalizedEmission = EMISSION_REGIONS.includes(emissionRegion) ? emissionRegion : 'ru'
   let stormRegion = String(cfg.storm_region || '')
@@ -1378,27 +1684,46 @@ function initialForm(cfg: Config, installRoot: string): SettingsForm {
     storm_region: stormRegion,
     storm_enabled: Boolean(cfg.storm_enabled ?? true),
     storm_notify: Boolean(cfg.storm_notify ?? true),
-    auto_check_updates: Boolean(cfg.auto_check_updates ?? true)
+    auto_check_updates: Boolean(cfg.auto_check_updates ?? true),
+    theme: cfg.theme || DEFAULT_THEME_ID,
+    background: cfg.background || 'theme',
+    bg_dim: Math.max(0, Math.min(80, Math.round(Number(cfg.bg_dim || 0)))),
+    bg_blur: Math.max(0, Math.min(24, Math.round(Number(cfg.bg_blur || 0)))),
+    bg_muted: Boolean(cfg.bg_muted),
+    glass_panels: Boolean(cfg.glass_panels),
+    snow_effect: cfg.snow_effect || '',
+    frame: cosmetics.frame || '',
+    title: cosmetics.title || ''
   }
 }
 
 export function SettingsModal({
   config,
+  cosmetics,
   installRoot,
   update: updateView,
+  onPreviewAppearance,
   onOpenUpdate,
   onOpenAbout,
   onClose
 }: {
   config: Config
+  cosmetics: CosmeticState
   installRoot: string
   update: UpdateView
+  onPreviewAppearance: (patch: AppearancePatch | null) => void
   onOpenUpdate: () => void
   onOpenAbout: () => void
   onClose: () => void
 }): React.JSX.Element {
   const mounted = useMounted()
-  const [form, setForm] = useState<SettingsForm>(() => initialForm(config, installRoot))
+  const initial = useMemo(
+    () => initialForm(config, installRoot, cosmetics),
+    [config, installRoot, cosmetics]
+  )
+  const [form, setForm] = useState<SettingsForm>(() =>
+    initialForm(config, installRoot, cosmetics)
+  )
   const [tokenVisible, setTokenVisible] = useState(false)
   const [hwid, setHwid] = useState(config.hwid || '')
   const [status, setStatus] = useState<LocalStatus | null>(null)
@@ -1406,15 +1731,209 @@ export function SettingsModal({
   const [hwidBusy, setHwidBusy] = useState(false)
   const [detecting, setDetecting] = useState(false)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const [gameError, setGameError] = useState('')
+  const [customBackgrounds, setCustomBackgrounds] = useState(config.custom_backgrounds)
+  const [bgBusy, setBgBusy] = useState(false)
+  const [dragOver, setDragOver] = useState(false)
   const updateBusy =
     updateView.status === 'checking' ||
     updateView.status === 'downloading' ||
     updateView.status === 'installing'
   const updateReady = updateHasRelease(updateView)
+  const dirty = useMemo(() => JSON.stringify(form) !== JSON.stringify(initial), [form, initial])
+  const unlocked = useMemo(() => new Set(cosmetics.unlocked), [cosmetics.unlocked])
+
+  useEffect(() => {
+    setCustomBackgrounds((prev) =>
+      JSON.stringify(prev) === JSON.stringify(config.custom_backgrounds)
+        ? prev
+        : config.custom_backgrounds
+    )
+  }, [config.custom_backgrounds])
+
+  useEffect(() => {
+    onPreviewAppearance({
+      theme: form.theme,
+      background: form.background,
+      bg_dim: form.bg_dim,
+      bg_blur: form.bg_blur,
+      bg_muted: form.bg_muted,
+      glass_panels: form.glass_panels,
+      snow_effect: form.snow_effect,
+      frame: form.frame,
+      title: form.title
+    })
+  }, [
+    form.theme,
+    form.background,
+    form.bg_dim,
+    form.bg_blur,
+    form.bg_muted,
+    form.glass_panels,
+    form.snow_effect,
+    form.frame,
+    form.title,
+    onPreviewAppearance
+  ])
+
+  useEffect(() => {
+    return () => onPreviewAppearance(null)
+  }, [onPreviewAppearance])
 
   const update = useCallback(<K extends keyof SettingsForm>(key: K, value: SettingsForm[K]): void => {
     setForm((prev) => ({ ...prev, [key]: value }))
+    if (key === 'game_root') setGameError('')
   }, [])
+
+  const reset = (): void => {
+    if (saving) return
+    setForm(initial)
+    setGameError('')
+    setStatus(null)
+  }
+
+  const resetToTheme = (): void => {
+    if (saving) return
+    setForm((prev) => ({
+      ...prev,
+      background: 'theme',
+      bg_dim: 0,
+      bg_blur: 0,
+      bg_muted: false,
+      glass_panels: false
+    }))
+  }
+
+  const importBackground = async (name: string, bytes: Uint8Array): Promise<void> => {
+    if (saving || bgBusy) return
+    if (customBackgrounds.length >= MAX_CUSTOM_BACKGROUND_COUNT) {
+      setStatus({
+        text: `Можно хранить не больше ${MAX_CUSTOM_BACKGROUND_COUNT} своих фонов. Удалите один из существующих.`,
+        tone: 'error'
+      })
+      return
+    }
+    setBgBusy(true)
+    setStatus({ text: 'Обрабатываю изображение…', tone: 'warn' })
+    try {
+      const prepared = await prepareBackgroundJpeg({ bytes })
+      const entries = await window.exboswitch.saveBackground({
+        name: backgroundDisplayName(name),
+        bytes: prepared.bytes,
+        suggested_dim: prepared.suggested_dim
+      })
+      if (!mounted.current) return
+      setCustomBackgrounds(entries)
+      const added = entries[entries.length - 1]
+      if (added) {
+        setForm((prev) => ({
+          ...prev,
+          background: customBackgroundValue(added.id),
+          bg_dim: added.suggested_dim,
+          bg_blur: 0
+        }))
+        setStatus({ text: `Фон «${added.name}» добавлен.`, tone: 'ok' })
+      }
+    } catch (exc) {
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
+    } finally {
+      if (mounted.current) setBgBusy(false)
+    }
+  }
+
+  const pickBackground = async (): Promise<void> => {
+    if (saving || bgBusy) return
+    if (customBackgrounds.length >= MAX_CUSTOM_BACKGROUND_COUNT) {
+      setStatus({
+        text: `Можно хранить не больше ${MAX_CUSTOM_BACKGROUND_COUNT} своих фонов. Удалите один из существующих.`,
+        tone: 'error'
+      })
+      return
+    }
+    try {
+      const picked = await window.exboswitch.pickBackgroundImage()
+      if (!picked) return
+      await importBackground(picked.name, picked.bytes)
+    } catch (exc) {
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
+    }
+  }
+
+  const deleteCustomBackground = async (id: string): Promise<void> => {
+    if (saving || bgBusy) return
+    setBgBusy(true)
+    try {
+      const entries = await window.exboswitch.deleteBackground(id)
+      if (!mounted.current) return
+      invalidateCustomBackgroundUrl(id)
+      setCustomBackgrounds(entries)
+      const value = customBackgroundValue(id)
+      setForm((prev) => (prev.background === value ? { ...prev, background: 'theme' } : prev))
+      setStatus({ text: 'Свой фон удалён.', tone: 'ok' })
+    } catch (exc) {
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
+    } finally {
+      if (mounted.current) setBgBusy(false)
+    }
+  }
+
+  const handleBackgroundDrop = (event: React.DragEvent<HTMLDivElement>): void => {
+    event.preventDefault()
+    setDragOver(false)
+    if (saving || bgBusy) return
+    const file = event.dataTransfer.files?.[0]
+    if (!file) return
+    if (file.size > MAX_BACKGROUND_SOURCE_BYTES) {
+      setStatus({ text: 'Файл слишком большой: максимум 25 МБ.', tone: 'error' })
+      return
+    }
+    void file
+      .arrayBuffer()
+      .then((buffer) => importBackground(file.name, new Uint8Array(buffer)))
+      .catch((exc) => {
+        if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
+      })
+  }
+
+  const previewTheme = themeById(form.theme)
+  const previewCustomId = parseCustomBackgroundValue(form.background)
+  const previewCustomUrl = useCustomBackgroundUrl(previewCustomId)
+  const previewBg = useMemo(() => {
+    if (form.background === 'theme') {
+      const def = backgroundById(previewTheme.backgroundId)
+      return {
+        image: def?.preview || '',
+        color: def?.color || previewTheme.preview.bg,
+        label: def?.name || 'фон темы'
+      }
+    }
+    if (previewCustomId) {
+      const entry = customBackgrounds.find((item) => item.id === previewCustomId)
+      return {
+        image: previewCustomUrl ? `url("${previewCustomUrl}")` : '',
+        color: previewTheme.preview.bg,
+        label: entry?.name || 'Свой фон'
+      }
+    }
+    const def = backgroundById(form.background)
+    return {
+      image: def?.preview || '',
+      color: def?.color || previewTheme.preview.bg,
+      label: def?.name || 'Фон'
+    }
+  }, [form.background, previewTheme, previewCustomId, previewCustomUrl, customBackgrounds])
+
+  const themeBackgroundPreview = backgroundById(
+    themeById(form.theme).backgroundId
+  )
+  const unlockedBackgrounds = useMemo(
+    () =>
+      BACKGROUNDS.filter(
+        (def) =>
+          def.id === CLASSIC_BACKGROUND_ID || isCosmeticUnlocked(def.id, unlocked)
+      ),
+    [unlocked]
+  )
 
   const endpointOptions = ((): Array<{ value: string; label: string }> => {
     const list = [...ENDPOINTS]
@@ -1427,7 +1946,7 @@ export function SettingsModal({
       const picked = await window.exboswitch.pickDirectory('Выберите папку STALZONE', form.game_root)
       if (picked) update('game_root', picked)
     } catch (exc) {
-      setStatus({ text: errorText(exc), color: P.RED })
+      setStatus({ text: errorText(exc), tone: 'error' })
     }
   }
 
@@ -1439,7 +1958,7 @@ export function SettingsModal({
       )
       if (picked) update('launcher_root', picked)
     } catch (exc) {
-      setStatus({ text: errorText(exc), color: P.RED })
+      setStatus({ text: errorText(exc), tone: 'error' })
     }
   }
 
@@ -1451,12 +1970,12 @@ export function SettingsModal({
       if (!mounted.current) return
       if (found) {
         update('game_root', found)
-        setStatus({ text: `Найдено: ${found}`, color: P.GREEN })
+        setStatus({ text: `Найдено: ${found}`, tone: 'ok' })
       } else {
-        setStatus({ text: 'Автоматически найти STALZONE не удалось.', color: P.RED })
+        setStatus({ text: 'Автоматически найти STALZONE не удалось.', tone: 'error' })
       }
     } catch (exc) {
-      if (mounted.current) setStatus({ text: errorText(exc), color: P.RED })
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
     } finally {
       if (mounted.current) setDetecting(false)
     }
@@ -1465,14 +1984,14 @@ export function SettingsModal({
   const recomputeHwid = async (): Promise<void> => {
     if (hwidBusy) return
     setHwidBusy(true)
-    setStatus({ text: 'Вычисляю аппаратный ID…', color: P.YELLOW })
+    setStatus({ text: 'Вычисляю аппаратный ID…', tone: 'warn' })
     try {
       const result = await window.exboswitch.recomputeHwid()
       if (!mounted.current) return
       setHwid(result.value)
-      setStatus({ text: `HWID: ${result.value}`, color: P.GREEN })
+      setStatus({ text: `HWID: ${result.value}`, tone: 'ok' })
     } catch (exc) {
-      if (mounted.current) setStatus({ text: errorText(exc), color: P.RED })
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
     } finally {
       if (mounted.current) setHwidBusy(false)
     }
@@ -1481,21 +2000,21 @@ export function SettingsModal({
   const checkUpdates = async (): Promise<void> => {
     if (checkingUpdates || updateBusy) return
     setCheckingUpdates(true)
-    setStatus({ text: 'Проверяю обновления…', color: P.YELLOW })
+    setStatus({ text: 'Проверяю обновления…', tone: 'warn' })
     try {
       const view = await window.exboswitch.checkForUpdates()
       if (!mounted.current) return
       if (view.status === 'available') {
-        setStatus({ text: `Доступно обновление ${view.latestVersion}.`, color: P.YELLOW })
+        setStatus({ text: `Доступно обновление ${view.latestVersion}.`, tone: 'warn' })
       } else if (view.status === 'up-to-date') {
-        setStatus({ text: `Установлена последняя версия ${view.currentVersion}.`, color: P.GREEN })
+        setStatus({ text: `Установлена последняя версия ${view.currentVersion}.`, tone: 'ok' })
       } else if (view.status === 'error') {
-        setStatus({ text: view.error || 'Не удалось проверить обновления.', color: P.RED })
+        setStatus({ text: view.error || 'Не удалось проверить обновления.', tone: 'error' })
       } else {
-        setStatus({ text: updateStatusTitle(view), color: P.MUTED })
+        setStatus({ text: updateStatusTitle(view), tone: 'muted' })
       }
     } catch (exc) {
-      if (mounted.current) setStatus({ text: errorText(exc), color: P.RED })
+      if (mounted.current) setStatus({ text: errorText(exc), tone: 'error' })
     } finally {
       if (mounted.current) setCheckingUpdates(false)
     }
@@ -1504,6 +2023,7 @@ export function SettingsModal({
   const save = async (): Promise<void> => {
     if (saving) return
     setSaving(true)
+    setGameError('')
     try {
       const input: SettingsInput = {
         game_root: form.game_root.trim(),
@@ -1521,53 +2041,463 @@ export function SettingsModal({
         storm_region: form.storm_region,
         storm_enabled: form.storm_enabled,
         storm_notify: form.storm_notify,
-        auto_check_updates: form.auto_check_updates
+        auto_check_updates: form.auto_check_updates,
+        theme: form.theme,
+        background: form.background,
+        bg_dim: form.bg_dim,
+        bg_blur: form.bg_blur,
+        bg_muted: form.bg_muted,
+        glass_panels: form.glass_panels,
+        snow_effect: form.snow_effect,
+        frame: form.frame,
+        title: form.title
       }
       await window.exboswitch.saveSettings(input)
       if (!mounted.current) return
       onClose()
     } catch (exc) {
       if (!mounted.current) return
+      const message = errorText(exc)
       setSaving(false)
-      setStatus({ text: errorText(exc), color: P.RED })
+      setStatus({ text: message, tone: 'error' })
+      if (/stalzone|папк|bin_ru|assets/i.test(message)) setGameError(message)
     }
   }
 
   return (
     <Modal
       title="Настройки"
+      subtitle="Запуск игры, Steam, мониторинг событий, внешний вид и обновления"
+      icon="settings"
+      size="lg"
       onClose={onClose}
-      width={680}
       className="modal-settings"
       footer={
-        <div className="settings-foot">
+        <>
           <StatusLine status={status} />
           <button
             type="button"
-            className="btn btn-accent"
+            className="btn btn-secondary"
+            disabled={saving || !dirty}
+            onClick={reset}
+          >
+            Сбросить
+          </button>
+          <button
+            type="button"
+            className={`btn btn-primary${saving ? ' busy' : ''}`}
             disabled={saving}
             onClick={() => void save()}
           >
+            {saving ? <Spinner size={14} /> : null}
             Сохранить
           </button>
-        </div>
+        </>
       }
     >
       <div className="settings-section">
-        <div className="section-label">Игра и запуск</div>
+        <div className="section-label">
+          <Icon name="palette" size={13} />
+          Внешний вид
+        </div>
 
-        <Field label="Папка игры STALZONE">
+        <AppearancePreviewTile
+          themeId={form.theme}
+          backgroundImage={previewBg.image}
+          backgroundColor={previewBg.color}
+          bgDim={form.bg_dim}
+          bgBlur={form.bg_blur}
+          bgMuted={form.bg_muted}
+          snow={form.snow_effect}
+          frame={form.frame}
+          title={form.title}
+          caption={`${previewTheme.name} · ${previewBg.label}`}
+        />
+
+        <div className="appearance-block">
+          <div className="appearance-block-head">
+            <span className="appearance-block-title">Тема оформления</span>
+            <span className="appearance-block-hint">{previewTheme.name}</span>
+          </div>
+          <div className="theme-grid" role="group" aria-label="Тема оформления">
+            {THEMES.map((theme) => {
+              const locked = !isCosmeticUnlocked(theme.id, unlocked)
+              const selected = form.theme === theme.id
+              return (
+                <button
+                  key={theme.id}
+                  type="button"
+                  className={`theme-card${selected ? ' selected' : ''}`}
+                  disabled={saving || locked}
+                  aria-pressed={selected}
+                  title={
+                    locked ? 'Откроется в календаре «Январская вахта»' : theme.description
+                  }
+                  onClick={() => update('theme', theme.id)}
+                >
+                  <ThemeCardSwatch theme={theme} />
+                  <span className="theme-card-row">
+                    <span className="theme-card-name">{theme.name}</span>
+                    {locked ? (
+                      <span className="theme-card-lock" aria-hidden="true">
+                        <Icon name="lock" size={11} />
+                      </span>
+                    ) : selected ? (
+                      <span className="theme-card-check" aria-hidden="true">
+                        <Icon name="check" size={12} />
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <div className="appearance-block">
+          <div className="appearance-block-head">
+            <span className="appearance-block-title">Фон</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              disabled={saving}
+              onClick={resetToTheme}
+            >
+              Сбросить к теме
+            </button>
+          </div>
+          <div className="bg-grid" role="group" aria-label="Фон">
+            <button
+              type="button"
+              className={`bg-card${form.background === 'theme' ? ' selected' : ''}`}
+              disabled={saving}
+              aria-pressed={form.background === 'theme'}
+              title="Фон выбранной темы"
+              onClick={() => update('background', 'theme')}
+            >
+              <span
+                className="bg-card-thumb"
+                style={
+                  themeBackgroundPreview
+                    ? {
+                        backgroundImage: themeBackgroundPreview.preview,
+                        backgroundColor: themeBackgroundPreview.color
+                      }
+                    : undefined
+                }
+              >
+                {form.background === 'theme' ? (
+                  <span className="bg-card-badge">Тема</span>
+                ) : null}
+              </span>
+              <span className="bg-card-name">Как в теме</span>
+            </button>
+            {unlockedBackgrounds.map((def) => {
+              const selected = form.background === def.id
+              return (
+                <button
+                  key={def.id}
+                  type="button"
+                  className={`bg-card${selected ? ' selected' : ''}`}
+                  disabled={saving}
+                  aria-pressed={selected}
+                  title={def.description}
+                  onClick={() => update('background', def.id)}
+                >
+                  <span
+                    className="bg-card-thumb"
+                    style={{
+                      backgroundImage: def.preview,
+                      backgroundColor: def.color
+                    }}
+                  />
+                  <span className="bg-card-name">{def.name}</span>
+                </button>
+              )
+            })}
+            {customBackgrounds.map((entry) => {
+              const value = customBackgroundValue(entry.id)
+              const selected = form.background === value
+              return (
+                <div className="bg-card-wrap" key={entry.id}>
+                  <button
+                    type="button"
+                    className={`bg-card${selected ? ' selected' : ''}`}
+                    disabled={saving}
+                    aria-pressed={selected}
+                    title={`${entry.name} · ${entry.width}×${entry.height}`}
+                    onClick={() => update('background', value)}
+                  >
+                    <CustomBackgroundThumb id={entry.id} />
+                    <span className="bg-card-name">{entry.name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="bg-card-delete"
+                    disabled={saving || bgBusy}
+                    aria-label={`Удалить фон ${entry.name}`}
+                    title="Удалить свой фон"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void deleteCustomBackground(entry.id)
+                    }}
+                  >
+                    <Icon name="trash" size={12} />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+
+          <div
+            className={`bg-drop${dragOver ? ' over' : ''}`}
+            onDragOver={(e) => {
+              e.preventDefault()
+              if (!saving && !bgBusy) setDragOver(true)
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={handleBackgroundDrop}
+          >
+            <div className="bg-drop-text">
+              Свой фон: JPG, PNG, WebP или BMP до 25 МБ. Перетащите файл сюда или выберите на
+              диске. Хранится локально, до {MAX_CUSTOM_BACKGROUND_COUNT} изображений.
+            </div>
+            <button
+              type="button"
+              className={`btn btn-secondary btn-sm${bgBusy ? ' busy' : ''}`}
+              disabled={
+                saving || bgBusy || customBackgrounds.length >= MAX_CUSTOM_BACKGROUND_COUNT
+              }
+              onClick={() => void pickBackground()}
+            >
+              {bgBusy ? <Spinner size={12} /> : <Icon name="upload" size={12} />}
+              Загрузить
+            </button>
+          </div>
+        </div>
+
+        <div className="appearance-sliders">
+          <Field label="Затемнение фона">
+            <div className="range-row">
+              <input
+                className="range"
+                type="range"
+                aria-label="Затемнение фона"
+                min={0}
+                max={80}
+                step={1}
+                value={form.bg_dim}
+                disabled={saving}
+                onChange={(e) => update('bg_dim', Number(e.target.value))}
+              />
+              <span className="range-value">{form.bg_dim}%</span>
+            </div>
+          </Field>
+          <Field label="Размытие фона">
+            <div className="range-row">
+              <input
+                className="range"
+                type="range"
+                aria-label="Размытие фона"
+                min={0}
+                max={24}
+                step={1}
+                value={form.bg_blur}
+                disabled={saving}
+                onChange={(e) => update('bg_blur', Number(e.target.value))}
+              />
+              <span className="range-value">{form.bg_blur} px</span>
+            </div>
+          </Field>
+        </div>
+
+        <div className="switch-group">
+          <Switch
+            checked={form.bg_muted}
+            disabled={saving}
+            onChange={(v) => update('bg_muted', v)}
+            label="Приглушить цвета фона"
+          />
+          <Switch
+            checked={form.glass_panels}
+            disabled={saving}
+            onChange={(v) => update('glass_panels', v)}
+            label="Стеклянные панели"
+            description="Боковая панель, док и модалки становятся полупрозрачными с размытием фона."
+          />
+        </div>
+
+        <div className="appearance-block">
+          <div className="appearance-block-head">
+            <span className="appearance-block-title">Рамка аватара</span>
+          </div>
+          <div className="appearance-picker" role="group" aria-label="Рамка аватара">
+            <button
+              type="button"
+              className={`appearance-chip${form.frame === '' ? ' selected' : ''}`}
+              disabled={saving}
+              aria-pressed={form.frame === ''}
+              onClick={() => update('frame', '')}
+            >
+              <span className="appearance-chip-icon">
+                <Icon name="user" size={13} />
+              </span>
+              <span className="appearance-chip-label">Без рамки</span>
+            </button>
+            {FRAME_REWARDS.map((reward) => {
+              const locked = !isCosmeticUnlocked(reward.id, unlocked)
+              const selected = form.frame === reward.id
+              return (
+                <button
+                  key={reward.id}
+                  type="button"
+                  className={`appearance-chip${selected ? ' selected' : ''}`}
+                  disabled={saving || locked}
+                  aria-pressed={selected}
+                  title={
+                    locked
+                      ? `Откроется в календаре: ${rewardUnlockLabel(reward)}`
+                      : reward.description
+                  }
+                  onClick={() => update('frame', reward.id)}
+                >
+                  <span className="avatar avatar-sm avatar-active" data-frame={reward.id}>
+                    А
+                  </span>
+                  <span className="appearance-chip-label">{reward.name}</span>
+                  {locked ? (
+                    <span className="appearance-chip-icon" aria-hidden="true">
+                      <Icon name="lock" size={11} />
+                    </span>
+                  ) : null}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <div className="appearance-block">
+          <div className="appearance-block-head">
+            <span className="appearance-block-title">Титул</span>
+          </div>
+          <div className="appearance-picker" role="group" aria-label="Титул">
+            <button
+              type="button"
+              className={`appearance-chip${form.title === '' ? ' selected' : ''}`}
+              disabled={saving}
+              aria-pressed={form.title === ''}
+              onClick={() => update('title', '')}
+            >
+              <span className="appearance-chip-icon">
+                <Icon name="star" size={13} />
+              </span>
+              <span className="appearance-chip-label">Без титула</span>
+            </button>
+            {TITLE_REWARDS.map((reward) => {
+              const locked = !isCosmeticUnlocked(reward.id, unlocked)
+              const selected = form.title === reward.id
+              return (
+                <button
+                  key={reward.id}
+                  type="button"
+                  className={`appearance-chip${selected ? ' selected' : ''}`}
+                  disabled={saving || locked}
+                  aria-pressed={selected}
+                  title={
+                    locked
+                      ? `Откроется в календаре: ${rewardUnlockLabel(reward)}`
+                      : reward.description
+                  }
+                  onClick={() => update('title', reward.id)}
+                >
+                  <span className="detail-title" data-title={reward.id}>
+                    {reward.name}
+                  </span>
+                  {locked ? (
+                    <span className="appearance-chip-icon" aria-hidden="true">
+                      <Icon name="lock" size={11} />
+                    </span>
+                  ) : null}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <div className="appearance-block">
+          <div className="appearance-block-head">
+            <span className="appearance-block-title">Снегопад</span>
+          </div>
+          <div className="appearance-picker" role="group" aria-label="Снегопад">
+            <button
+              type="button"
+              className={`appearance-chip${form.snow_effect === '' ? ' selected' : ''}`}
+              disabled={saving}
+              aria-pressed={form.snow_effect === ''}
+              onClick={() => update('snow_effect', '')}
+            >
+              <span className="appearance-chip-icon">
+                <Icon name="snowflake" size={13} />
+              </span>
+              <span className="appearance-chip-label">Без снега</span>
+            </button>
+            {SNOWFALL_REWARDS.map((reward) => {
+              const locked = !isCosmeticUnlocked(reward.id, unlocked)
+              const selected = form.snow_effect === reward.id
+              return (
+                <button
+                  key={reward.id}
+                  type="button"
+                  className={`appearance-chip${selected ? ' selected' : ''}`}
+                  disabled={saving || locked}
+                  aria-pressed={selected}
+                  title={
+                    locked
+                      ? `Откроется в календаре: ${rewardUnlockLabel(reward)}`
+                      : reward.description
+                  }
+                  onClick={() => update('snow_effect', reward.id)}
+                >
+                  <span className="appearance-chip-icon">
+                    <Icon name="snowflake" size={13} />
+                  </span>
+                  <span className="appearance-chip-label">{reward.name}</span>
+                  {locked ? (
+                    <span className="appearance-chip-icon" aria-hidden="true">
+                      <Icon name="lock" size={11} />
+                    </span>
+                  ) : null}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <p className="field-hint section-hint">
+          Косметика открывается в календаре «Январская вахта». Заблокированные награды
+          отмечены замком и не применяются.
+        </p>
+      </div>
+
+      <div className="settings-section">
+        <div className="section-label">
+          <Icon name="folder" size={13} />
+          Игра и запуск
+        </div>
+
+        <Field label="Папка игры STALZONE" error={gameError || undefined}>
           <div className="input-row">
             <input
               className="input"
               value={form.game_root}
               disabled={saving}
+              aria-invalid={Boolean(gameError)}
               placeholder="E:\Steam\steamapps\common\STALZONE"
               onChange={(e) => update('game_root', e.target.value)}
             />
             <button
               type="button"
-              className="btn btn-panel btn-compact"
+              className="btn btn-secondary"
               disabled={saving}
               onClick={() => void browseGame()}
             >
@@ -1575,10 +2505,11 @@ export function SettingsModal({
             </button>
             <button
               type="button"
-              className="btn btn-panel btn-compact"
+              className={`btn btn-secondary${detecting ? ' busy' : ''}`}
               disabled={saving || detecting}
               onClick={() => void detectGame()}
             >
+              {detecting ? <Spinner size={13} /> : null}
               Найти
             </button>
           </div>
@@ -1594,7 +2525,7 @@ export function SettingsModal({
             />
             <button
               type="button"
-              className="btn btn-panel btn-compact"
+              className="btn btn-secondary"
               disabled={saving}
               onClick={() => void browseLauncher()}
             >
@@ -1608,6 +2539,7 @@ export function SettingsModal({
             <input
               className="range"
               type="range"
+              aria-label="Размер памяти (МБ)"
               min={MEMORY_MIN}
               max={MEMORY_MAX}
               step={MEMORY_STEP}
@@ -1615,7 +2547,7 @@ export function SettingsModal({
               disabled={saving}
               onChange={(e) => update('memory_mb', Number(e.target.value))}
             />
-            <span className="range-value">{form.memory_mb} MB</span>
+            <span className="range-value">{form.memory_mb} МБ</span>
           </div>
         </Field>
 
@@ -1627,14 +2559,59 @@ export function SettingsModal({
             disabled={saving}
           />
         </Field>
+
+        <div className="switch-group">
+          <Switch
+            checked={form.auto_refresh_on_start}
+            disabled={saving}
+            onChange={(v) => update('auto_refresh_on_start', v)}
+            label="Проверять сохранённые сессии при запуске"
+          />
+          <Switch
+            checked={form.close_running}
+            disabled={saving}
+            onChange={(v) => update('close_running', v)}
+            label="Закрывать запущенную игру при смене аккаунта"
+          />
+          <Switch
+            checked={form.confirm_before_close}
+            disabled={saving}
+            onChange={(v) => update('confirm_before_close', v)}
+            label="Спрашивать перед закрытием игры"
+          />
+        </div>
       </div>
 
       <div className="settings-section">
-        <div className="section-label">Мониторинг событий</div>
+        <div className="section-label">
+          <Icon name="steam" size={13} />
+          Steam
+        </div>
+        <div className="switch-group">
+          <Switch
+            checked={form.auto_switch_steam}
+            disabled={saving}
+            onChange={(v) => update('auto_switch_steam', v)}
+            label="Автоматически переключать Steam перед игрой"
+            description="Если Steam открыт под другим аккаунтом, лаунчер переключит его перед запуском."
+          />
+        </div>
+        <p className="field-hint section-hint">
+          Сохранённые Steam-аккаунты показаны в разделе «Steam» слева: кнопка запуска на карточке
+          запускает STALZONE через Steam. Переключение, вход и привязка к EXBO-профилю — в окне
+          «Управление Steam» (чип Steam в шапке или кнопка в сайдбаре).
+        </p>
+      </div>
+
+      <div className="settings-section">
+        <div className="section-label">
+          <Icon name="zap" size={13} />
+          STALZONE и мониторинг
+        </div>
 
         <Field
           label="Токен API STALZONE (статус выброса)"
-          hint="Нужен для запроса eapi.stalzone.net/{регион}/emission. Хранится в config.json в открытом виде."
+          hint="Нужен для запроса eapi.stalzone.net/{регион}/emission и профиля персонажа. Хранится в config.json в открытом виде."
         >
           <div className="input-row">
             <input
@@ -1649,7 +2626,7 @@ export function SettingsModal({
             />
             <button
               type="button"
-              className="btn btn-panel btn-compact"
+              className="btn btn-secondary"
               tabIndex={-1}
               onClick={() => setTokenVisible((v) => !v)}
             >
@@ -1670,7 +2647,7 @@ export function SettingsModal({
               disabled={saving}
             />
           </Field>
-          <Field label="Регион снежной бури (сторонний трекер Lunar)">
+          <Field label="Регион снежной бури (Lunar)">
             <Select
               value={form.storm_region}
               onChange={(value) => update('storm_region', value)}
@@ -1686,35 +2663,8 @@ export function SettingsModal({
           Снежная буря — отдельное событие между выбросами (третий регион трекер не отслеживает).
           Токен для неё не нужен.
         </div>
-      </div>
 
-      <div className="settings-section">
-        <div className="section-label">Поведение и уведомления</div>
         <div className="switch-group">
-          <Switch
-            checked={form.auto_refresh_on_start}
-            disabled={saving}
-            onChange={(v) => update('auto_refresh_on_start', v)}
-            label="Проверять сохранённые сессии при запуске"
-          />
-          <Switch
-            checked={form.close_running}
-            disabled={saving}
-            onChange={(v) => update('close_running', v)}
-            label="Закрывать запущенную игру при смене аккаунта"
-          />
-          <Switch
-            checked={form.confirm_before_close}
-            disabled={saving}
-            onChange={(v) => update('confirm_before_close', v)}
-            label="Спрашивать перед закрытием игры"
-          />
-          <Switch
-            checked={form.auto_switch_steam}
-            disabled={saving}
-            onChange={(v) => update('auto_switch_steam', v)}
-            label="Автоматически переключать Steam перед игрой"
-          />
           <Switch
             checked={form.emission_enabled}
             disabled={saving}
@@ -1743,7 +2693,10 @@ export function SettingsModal({
       </div>
 
       <div className="settings-section">
-        <div className="section-label">Обновления</div>
+        <div className="section-label">
+          <Icon name="download" size={13} />
+          Обновления
+        </div>
         <div className="update-settings-row">
           <div className="update-settings-info">
             <div className="update-settings-title">{updateStatusTitle(updateView)}</div>
@@ -1759,7 +2712,7 @@ export function SettingsModal({
             {updateReady ? (
               <button
                 type="button"
-                className="btn btn-accent btn-compact"
+                className="btn btn-primary btn-sm"
                 disabled={saving}
                 onClick={onOpenUpdate}
               >
@@ -1772,12 +2725,12 @@ export function SettingsModal({
             ) : null}
             <button
               type="button"
-              className="btn btn-panel btn-compact"
+              className="btn btn-secondary btn-sm"
               disabled={saving || updateBusy || checkingUpdates}
               onClick={() => void checkUpdates()}
             >
               {updateBusy || checkingUpdates ? (
-                <span className="spinner" aria-hidden="true" />
+                <Spinner size={12} />
               ) : (
                 <Icon name="refresh" size={12} />
               )}
@@ -1785,7 +2738,7 @@ export function SettingsModal({
             </button>
             <button
               type="button"
-              className="btn btn-panel btn-compact"
+              className="btn btn-secondary btn-sm"
               disabled={saving}
               onClick={onOpenAbout}
             >
@@ -1804,15 +2757,14 @@ export function SettingsModal({
       </div>
 
       <div className="settings-section settings-hwid">
-        <div className="hwid-text">
-          HWID: {hwid ? `${hwid.slice(0, 16)}…` : 'не вычислен'}
-        </div>
+        <div className="hwid-text">HWID: {hwid ? `${hwid.slice(0, 16)}…` : 'не вычислен'}</div>
         <button
           type="button"
-          className="btn btn-panel btn-compact"
+          className="btn btn-secondary btn-sm"
           disabled={saving || hwidBusy}
           onClick={() => void recomputeHwid()}
         >
+          {hwidBusy ? <Spinner size={12} /> : null}
           Пересчитать HWID
         </button>
       </div>

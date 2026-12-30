@@ -4,10 +4,13 @@ import type {
   AddPasswordInput,
   AddSessionInput,
   AppSnapshot,
+  BackgroundSource,
+  CustomBackground,
   EditProfileInput,
   ExboSwitchApi,
   ExternalLinkKind,
   IpcResult,
+  SaveBackgroundInput,
   SettingsInput,
   ShortcutName,
   UpdateView
@@ -36,12 +39,25 @@ const api: ExboSwitchApi = {
     }
   },
 
+  windowMinimize: () => invoke<void>('window:minimize'),
+  windowToggleMaximize: () => invoke<boolean>('window:toggleMaximize'),
+  windowClose: () => invoke<void>('window:close'),
+  isWindowMaximized: () => invoke<boolean>('window:isMaximized'),
+  onWindowMaximized: (callback) => {
+    const listener = (_event: unknown, maximized: boolean): void => callback(Boolean(maximized))
+    ipcRenderer.on('window:maximized-changed', listener)
+    return () => {
+      ipcRenderer.removeListener('window:maximized-changed', listener)
+    }
+  },
+
   selectProfile: (login) => invoke<void>('api:selectProfile', login),
   refreshSelected: () => invoke<void>('api:refreshSelected'),
   refreshProfile: (login) => invoke<void>('api:refreshProfile', login),
   playSelected: () => invoke<void>('api:playSelected'),
   playProfile: (login) => invoke<void>('api:playProfile', login),
   playViaSteam: (login) => invoke<void>('api:playViaSteam', login),
+  playSteamAccount: (steamid) => invoke<void>('api:playSteamAccount', steamid),
   stopGame: () => invoke<void>('api:stopGame'),
   importCurrentAccount: () => invoke<void>('api:importCurrentAccount'),
   clearLog: () => invoke<void>('api:clearLog'),
@@ -62,6 +78,11 @@ const api: ExboSwitchApi = {
 
   saveSettings: (input: SettingsInput) => invoke<void>('api:saveSettings', input),
   pickDirectory: (title: string, initial: string) => invoke<string | null>('api:pickDirectory', title, initial),
+  pickBackgroundImage: () => invoke<BackgroundSource | null>('api:pickBackgroundImage'),
+  saveBackground: (input: SaveBackgroundInput) =>
+    invoke<CustomBackground[]>('api:saveBackground', input),
+  deleteBackground: (id: string) => invoke<CustomBackground[]>('api:deleteBackground', id),
+  getBackgroundImage: (id: string) => invoke<Uint8Array>('api:getBackgroundImage', id),
   detectGameFolder: () => invoke<string | null>('api:detectGameFolder'),
   recomputeHwid: () => invoke('api:recomputeHwid'),
   refreshEmission: () => invoke('api:refreshEmission'),
