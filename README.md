@@ -248,10 +248,11 @@ STALZONE можно запускать двумя способами. Обычн
 - Награды применяются кнопкой «Применить» в календаре или в настройках
   «Внешний вид». Полученная косметика сохраняется в зашифрованном кэше
   `rewards.dat` и работает без сети; забрать новый день можно только онлайн.
-- Серверная часть — Cloudflare Worker + D1 в папке `rewards-worker/`
-  (`rewards.kolaars.ru`). Лаунчер отправляет только анонимный SHA-256
-  идентификатора устройства, без почты, EXBO-сессии и SteamID. Время и
-  выдача наград проверяются на сервере.
+- Серверная часть — Cloudflare Worker + D1: код в `rewards-worker/`, боевой
+  маршрут `rewards.kolaars.ru/*` обслуживает воркер `kolaars` из портфолио
+  (подробнее — раздел «Воркер наград»). Лаунчер отправляет только анонимный
+  SHA-256 идентификатора устройства, без почты, EXBO-сессии и SteamID. Время
+  и выдача наград проверяются на сервере.
 
 ## Примечания
 
@@ -293,7 +294,8 @@ STALZONE можно запускать двумя способами. Обычн
 Лаунчер написан на TypeScript: Electron (main-процесс и preload) + React в
 интерфейсе, сборка через `electron-vite`, упаковка через `electron-builder`.
 
-Требуется Node.js 20+ и npm.
+Требуется Node.js 22.18+ или 24 (тесты воркера импортируют `.ts`-файлы
+напрямую и используют `node:sqlite`) и npm.
 
 ```powershell
 npm install                    # один раз
@@ -328,10 +330,35 @@ portable exe и прикрепляет его к GitHub Release. Описани�
 - `src\renderer\` — интерфейс на React;
 - `src\shared\` — общие типы, палитра, справочник статистики (`stats.ts`) и
   подписи профиля (`profile.ts`);
-- `rewards-worker\` — Cloudflare Worker + D1 для календаря наград (свои
-  зависимости и `node --test` тесты, деплой через `wrangler deploy`);
+- `rewards-worker\` — исходники Cloudflare Worker + D1 для календаря наград
+  (`src\app.js`, `src\manifest.js`, миграция D1 и `node --test` тесты);
+  боевой воркер `kolaars` и деплой — в портфолио, см. «Воркер наград»;
 - `tests\` — автотесты Vitest (используют временные каталоги и моки, реальные
   `%LOCALAPPDATA%\ExboSwitch` не изменяются).
+
+## Воркер наград
+
+Бэкенд календаря — Cloudflare Worker + D1. Отдельного воркера
+`exboswitch-rewards` нет: маршрут `rewards.kolaars.ru/*` обслуживает воркер
+`kolaars` из репозитория портфолио (`E:\kolaars-portfolio`, не git). В нём
+`src/index.js` — обёртка, которая импортирует `./rewards/app.js` и
+`./rewards/manifest.js`; эти два файла должны совпадать с
+`rewards-worker/src/` (проверка: `npm run rewards:check`). Фактическая
+конфигурация (маршрут, D1 binding `DB`) — в `rewards-worker/wrangler.toml` как
+справка и в `wrangler.toml` портфолио.
+
+- Тесты воркера: `cd rewards-worker` и `node --test tests/*.test.mjs` (или
+  `npm test`). Нужен Node.js 22.18+ / 24: `tests/manifest.test.mjs` импортирует
+  `src/shared/cosmetics.ts` напрямую, а `tests/fake-d1.mjs` использует
+  `node:sqlite`.
+- Проверка синхронности с портфолио: `npm run rewards:check` из корня (или
+  `npm run sync:check` в `rewards-worker`). Если папки портфолио нет, проверка
+  пропускается; скрипт только читает файлы и ничего не меняет.
+- Деплой выполняется из `E:\kolaars-portfolio` через wrangler, не из
+  `rewards-worker/` (скрипт `deploy` там убран, чтобы случайно не завести
+  отдельного воркера).
+- Миграции D1: `rewards-worker/migrations/0001_init.sql` (идемпотентна,
+  `IF NOT EXISTS`); база `exboswitch-rewards`, binding `DB`.
 
 ## Решение проблем
 
