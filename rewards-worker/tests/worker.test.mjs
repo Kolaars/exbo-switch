@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createFakeD1 } from './fake-d1.mjs'
-import { handleRequest } from '../src/app.js'
+import { clientIp, handleRequest } from '../src/app.js'
 import { DAY_REWARDS, MILESTONES } from '../src/manifest.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -367,4 +367,128 @@ test('unexpected server failures return a generic JSON error', async () => {
   assert.equal(res.status, 500)
   assert.equal(res.json.error.code, 'INTERNAL')
   assert.equal(res.text.includes('DB binding'), false)
+})
+
+test('D1 failures in the middle of a request return a generic 500', async () => {
+  const env = await setup()
+  const now = mskMonth(2027, 1, 10, 12, 0, 0)
+  const { token } = await register(env, now)
+
+  const failOn = (needle) => ({
+    prepare(sql) {
+      if (sql.includes(needle)) throw new Error(`D1 failure: ${needle}`)
+      return env.DB.prepare(sql)
+    },
+    exec: env.DB.exec,
+    rawQuery: env.DB.rawQuery,
+    close: env.DB.close
+  })
+
+  const claim = await call(
+    { DB: failOn('INSERT INTO claims') },
+    'POST',
+    '/v1/claim',
+    { now, token, body: { day: 1 } }
+  )
+  assert.equal(claim.status, 500)
+  assert.equal(claim.json.error.code, 'INTERNAL')
+  assert.equal(claim.text.includes('D1 failure'), false)
+  assert.equal(env.DB.rawQuery('SELECT COUNT(*) AS count FROM claims')[0].count, 0)
+
+  const calendar = await call(
+    { DB: failOn('FROM claims') },
+    'GET',
+    '/v1/calendar',
+    { now, token }
+  )
+  assert.equal(calendar.status, 500)
+  assert.equal(calendar.json.error.code, 'INTERNAL')
+  assert.equal(calendar.text.includes('D1 failure'), false)
+})
+
+test('concurrent claims for the same day stay idempotent', async () => {
+  const env = await setup()
+  const now = mskMonth(2027, 1, 10, 12, 0, 0)
+  const { token } = await register(env, now)
+
+  const [first, second] = await Promise.all([
+    call(env, 'POST', '/v1/claim', { now, token, body: { day: 3 } }),
+    call(env, 'POST', '/v1/claim', { now, token, body: { day: 3 } })
+  ])
+  assert.equal(first.status, 200, first.text)
+  assert.equal(second.status, 200, second.text)
+  assert.equal(first.json.reward_id, 'polar-night')
+  assert.equal(second.json.reward_id, 'polar-night')
+  assert.equal(
+    [first.json.already_claimed, second.json.already_claimed].filter(Boolean).length,
+    1
+  )
+  assert.equal(first.json.claimed_at, second.json.claimed_at)
+  const rows = env.DB.rawQuery(
+    'SELECT * FROM claims WHERE event_year = ? AND day = ?',
+    2027,
+    3
+  )
+  assert.equal(rows.length, 1)
+})
+
+test('expired tokens are rejected', async () => {
+  const env = await setup()
+  const now = mskMonth(2027, 1, 10, 12, 0, 0)
+  const { token } = await register(env, now)
+  const dayMs = 24 * 60 * 60 * 1000
+
+  const valid = await call(env, 'GET', '/v1/calendar', {
+    now: now + 179 * dayMs,
+    token
+  })
+  assert.equal(valid.status, 200)
+
+  const expired = now + 181 * dayMs
+  const calendar = await call(env, 'GET', '/v1/calendar', { now: expired, token })
+  assert.equal(calendar.status, 401)
+  assert.equal(calendar.json.error.code, 'UNAUTHORIZED')
+
+  const claim = await call(env, 'POST', '/v1/claim', {
+    now: expired,
+    token,
+    body: { day: 1 }
+  })
+  assert.equal(claim.status, 401)
+  assert.equal(claim.json.error.code, 'UNAUTHORIZED')
+})
+
+test('unknown rewards and out-of-range days are rejected', async () => {
+  const env = await setup()
+  const now = mskMonth(2027, 1, 10, 12, 0, 0)
+  const { token } = await register(env, now)
+
+  for (const day of [0, 32, 999, -1]) {
+    const res = await call(env, 'POST', '/v1/claim', {
+      now,
+      token,
+      body: { day, reward_id: 'theme-neon' }
+    })
+    assert.equal(res.status, 400, `day=${day}`)
+    assert.equal(res.json.error.code, 'INVALID_REQUEST')
+  }
+
+  const res = await call(env, 'POST', '/v1/claim', {
+    now,
+    token,
+    body: { day: 5, reward_id: 'theme-neon' }
+  })
+  assert.equal(res.status, 200)
+  assert.equal(res.json.reward_id, 'snow-first')
+})
+
+test('clientIp trusts only cf-connecting-ip', () => {
+  const withCf = new Request('https://rewards.kolaars.ru/health', {
+    headers: { 'cf-connecting-ip': ' 203.0.113.5 ', 'x-forwarded-for': '198.51.100.1' }
+  })
+  assert.equal(clientIp(withCf), '203.0.113.5')
+  const onlyXff = new Request('https://rewards.kolaars.ru/health', {
+    headers: { 'x-forwarded-for': '198.51.100.1' }
+  })
+  assert.equal(clientIp(onlyXff), 'local')
 })

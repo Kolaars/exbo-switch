@@ -1,14 +1,21 @@
-name = "exboswitch-rewards"
+# Справочная конфигурация фактического деплоя.
+# Отдельного воркера exboswitch-rewards нет: rewards.kolaars.ru/* обслуживает
+# воркер kolaars из репозитория портфолио (E:\kolaars-portfolio), где
+# src/index.js импортирует ./rewards/app.js и ./rewards/manifest.js.
+# Файлы в src/rewards/ синхронизируются из rewards-worker/src/
+# (проверка: npm run rewards:check). Деплой выполняется из портфолио,
+# а не из этой папки.
+name = "kolaars"
 main = "src/index.js"
 compatibility_date = "2026-10-01"
 workers_dev = true
+preview_urls = false
 
 routes = [
-  { pattern = "rewards.kolaars.ru", custom_domain = true }
+  { pattern = "rewards.kolaars.ru/*", zone_name = "kolaars.ru" }
 ]
 
 [[d1_databases]]
 binding = "DB"
 database_name = "exboswitch-rewards"
-# Replace with the id printed by `wrangler d1 create exboswitch-rewards`.
 database_id = "b3bfd10a-a8fb-4035-83c4-9ac07072b199"

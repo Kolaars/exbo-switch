@@ -26,6 +26,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "test:watch": "vitest",
+    "rewards:check": "node scripts/check-rewards-sync.mjs",
     "prepackage": "node scripts/todo-check.mjs --strict",
     "package": "electron-vite build && electron-builder --win portable --x64",
     "package:dir": "electron-vite build && electron-builder --win dir --x64"
