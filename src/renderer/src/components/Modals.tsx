@@ -1520,12 +1520,18 @@ function useCustomBackgroundUrl(id: string | null): string {
 }
 
 function ThemeCardSwatch({ theme }: { theme: ThemeDef }): React.JSX.Element {
+  const def = backgroundById(theme.backgroundId)
   return (
     <span
       className="theme-card-swatch"
       style={
         {
-          background: `linear-gradient(135deg, ${theme.preview.bg} 0%, ${theme.preview.bgSoft} 55%, ${theme.preview.panel} 100%)`,
+          backgroundImage: def
+            ? `linear-gradient(180deg, ${theme.preview.bg}00 0%, ${theme.preview.bgSoft}dd 100%), ${def.preview}`
+            : `linear-gradient(135deg, ${theme.preview.bg} 0%, ${theme.preview.bgSoft} 55%, ${theme.preview.panel} 100%)`,
+          backgroundSize: def ? 'cover, cover' : undefined,
+          backgroundPosition: def ? 'center, center' : undefined,
+          backgroundColor: theme.preview.bg,
           '--theme-line': theme.preview.line
         } as React.CSSProperties
       }

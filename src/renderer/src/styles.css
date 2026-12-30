@@ -1648,8 +1648,9 @@ img {
 
 .detail-names {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 7px;
+  gap: 2px 7px;
   min-width: 0;
   flex: 1 1 auto;
 }

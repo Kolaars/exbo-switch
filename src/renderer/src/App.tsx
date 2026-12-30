@@ -42,7 +42,7 @@ interface EffectiveAppearance {
   backgroundKey: string
   backgroundImage: string
   backgroundColor: string
-  backgroundKind: 'classic' | 'procedural' | 'custom'
+  backgroundKind: 'classic' | 'wallpaper' | 'custom'
   bgDim: number
   bgBlur: number
   bgMuted: boolean
@@ -67,7 +67,7 @@ function resolveAppearance(
 
   const rawBackground = preview?.background ?? cfg.background ?? 'theme'
   let backgroundKey = 'theme'
-  let backgroundKind: EffectiveAppearance['backgroundKind'] = 'procedural'
+  let backgroundKind: EffectiveAppearance['backgroundKind'] = 'wallpaper'
   let backgroundImage = ''
   let backgroundColor = themeDef.preview.bg
 
