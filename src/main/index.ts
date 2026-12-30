@@ -1,6 +1,5 @@
 /** Electron main entry: window, IPC handlers and controller lifecycle. */
 import path from 'node:path'
-import type { IpcMainInvokeEvent } from 'electron'
 import { BrowserWindow, Menu, app, dialog, ipcMain, nativeTheme, shell } from 'electron'
 import { APP_DISPLAY_NAME } from '../shared/types'
 import type {
@@ -21,29 +20,12 @@ import type { ControllerDialogs } from './controller'
 import { readBackgroundSource } from './backgrounds'
 import { friendlyError } from './errors'
 import { configureRuntimePaths, resourcePath } from './paths'
+import { denyAllPermissions, guardNavigation, trustedWindow } from './security'
 import { resolveInstallTarget } from './updater'
 
 const isDev = !app.isPackaged
 let mainWindow: BrowserWindow | null = null
 let controller: AppController | null = null
-
-const ALLOWED_EXTERNAL_HOSTS = new Set([
-  'exbo.kolaars.ru',
-  'github.com',
-  'www.github.com',
-  'api.github.com'
-])
-
-function isAllowedExternalUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url)
-    return parsed.protocol === 'https:' && ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname)
-  } catch {
-    return false
-  }
-}
-
-
 
 function applyRuntimePaths(): void {
   if (isDev) {
@@ -64,7 +46,7 @@ function applyRuntimePaths(): void {
 
 function handle<T>(channel: string, fn: (...args: any[]) => T | Promise<T>): void {
   ipcMain.handle(channel, async (event, ...args: any[]): Promise<IpcResult<T>> => {
-    if (!trustedWindow(event)) return { ok: false, error: 'Доступ запрещён' }
+    if (!trustedWindow(mainWindow, event)) return { ok: false, error: 'Доступ запрещён' }
     try {
       const value = await fn(...args)
       return { ok: true, value }
@@ -74,18 +56,10 @@ function handle<T>(channel: string, fn: (...args: any[]) => T | Promise<T>): voi
   })
 }
 
-function trustedWindow(event: IpcMainInvokeEvent): BrowserWindow | null {
-  const win = mainWindow
-  if (!win || win.isDestroyed()) return null
-  if (event.sender !== win.webContents) return null
-  if (!event.senderFrame || event.senderFrame !== win.webContents.mainFrame) return null
-  return win
-}
-
 function registerWindowIpc(): void {
   const windowHandle = <T>(channel: string, fn: (win: BrowserWindow) => T | Promise<T>): void => {
     ipcMain.handle(channel, async (event): Promise<IpcResult<T>> => {
-      const win = trustedWindow(event)
+      const win = trustedWindow(mainWindow, event)
       if (!win) return { ok: false, error: 'Доступ запрещён' }
       try {
         const value = await fn(win)
@@ -242,7 +216,7 @@ function createDialogs(): ControllerDialogs {
 function createWindow(): void {
   nativeTheme.themeSource = 'dark'
   const iconPath = resourcePath(path.join('assets', 'icon.ico'))
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: 1180,
     height: 780,
     minWidth: 1024,
@@ -261,6 +235,9 @@ function createWindow(): void {
       spellcheck: false
     }
   })
+  mainWindow = win
+  denyAllPermissions(win.webContents.session)
+  guardNavigation(win)
   Menu.setApplicationMenu(null)
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show()
@@ -279,13 +256,6 @@ function createWindow(): void {
   })
   mainWindow.on('closed', () => {
     mainWindow = null
-  })
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (isAllowedExternalUrl(url)) void shell.openExternal(url)
-    return { action: 'deny' }
-  })
-  mainWindow.webContents.on('will-navigate', (event) => {
-    event.preventDefault()
   })
   mainWindow.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return
@@ -320,7 +290,8 @@ if (!gotLock) {
     registerIpc()
     createWindow()
     controller = new AppController(createDialogs(), {
-      updateTarget: resolveInstallTarget(process.env, app.isPackaged)
+      updateTarget: resolveInstallTarget(process.env, app.isPackaged),
+      packaged: app.isPackaged
     })
     controller.setOnChange((snapshot) => {
       if (mainWindow && !mainWindow.isDestroyed()) {

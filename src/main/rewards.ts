@@ -52,12 +52,16 @@ function invalidCalendar(): RewardsError {
   )
 }
 
-export function rewardsBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
+export function rewardsBaseUrl(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { packaged?: boolean } = {}
+): string {
   const raw = String(env.EXBOSWITCH_REWARDS_URL || '').trim()
   if (!raw) return DEFAULT_REWARDS_URL
   try {
     const url = new URL(raw)
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return DEFAULT_REWARDS_URL
+    if (options.packaged && url.protocol !== 'https:') return DEFAULT_REWARDS_URL
     return `${url.origin}${url.pathname.replace(/\/+$/, '')}`
   } catch {
     return DEFAULT_REWARDS_URL
@@ -201,6 +205,7 @@ export interface RewardsClientOptions {
   fetchImpl?: typeof fetch
   timeoutMs?: number
   now?: () => number
+  packaged?: boolean
 }
 
 export interface ClaimResult {
@@ -218,7 +223,9 @@ export class RewardsClient {
 
   constructor(options: RewardsClientOptions) {
     this.store = options.store
-    this.baseUrl = (options.baseUrl ?? rewardsBaseUrl()).replace(/\/+$/, '')
+    this.baseUrl = (
+      options.baseUrl ?? rewardsBaseUrl(process.env, { packaged: options.packaged })
+    ).replace(/\/+$/, '')
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
     this.timeoutMs = options.timeoutMs ?? REWARDS_TIMEOUT_MS
     this.now = options.now ?? (() => Date.now())
@@ -329,7 +336,12 @@ export class RewardsClient {
     try {
       const headers: Record<string, string> = { Accept: 'application/json' }
       if (token) headers.Authorization = `Bearer ${token}`
-      const init: RequestInit = { method, headers, signal: controller.signal }
+      const init: RequestInit = {
+        method,
+        headers,
+        signal: controller.signal,
+        redirect: token ? 'error' : 'follow'
+      }
       if (body !== undefined) {
         headers['Content-Type'] = 'application/json'
         init.body = JSON.stringify(body)

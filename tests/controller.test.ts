@@ -3230,16 +3230,66 @@ describe('AppController STALZONE token security', () => {
   it('redacts tokens and sessions from log messages and the log file', () => {
     writeConfig({ stalzone_token: 'secret-token-xyz' })
     const ctrl = startController()
-    ;(ctrl as any).log('token secret-token-xyz and ?session=abcdef', 'warn')
+    ;(ctrl as any).log(
+      'token secret-token-xyz and ?session=abcdef&pass=pass-value&passhash=passhash-value&secret=secret-value&code=code-value',
+      'warn'
+    )
     const messages = ctrl
       .getSnapshot()
       .logs.map((entry: any) => entry.message)
       .join('\n')
     expect(messages).not.toContain('secret-token-xyz')
     expect(messages).not.toContain('session=abcdef')
+    expect(messages).not.toContain('pass-value')
+    expect(messages).not.toContain('passhash-value')
+    expect(messages).not.toContain('secret-value')
+    expect(messages).not.toContain('code-value')
     expect(messages).toContain('<redacted>')
     const logFile = fs.readFileSync(path.join(home, 'launcher.log'), 'utf8')
     expect(logFile).not.toContain('secret-token-xyz')
     expect(logFile).not.toContain('session=abcdef')
+    expect(logFile).not.toContain('pass-value')
+    expect(logFile).not.toContain('passhash-value')
+    expect(logFile).not.toContain('secret-value')
+    expect(logFile).not.toContain('code-value')
+  })
+
+  it('rejects non-official or non-HTTPS auth endpoints in saveSettings', async () => {
+    writeConfig({ game_root: '' })
+    const ctrl = startController()
+    const base = ctrl.getSnapshot().config
+    for (const endpoint of [
+      'http://launcher.stalcraft.net',
+      'https://evil.example',
+      'https://launcher.stalcraft.net.evil.example',
+      'https://launcher.stalcraft.net/api',
+      'https://user:pass@launcher.stalcraft.net',
+      'https://launcher.stalcraft.net:8443',
+      'javascript:alert(1)',
+      ''
+    ]) {
+      await expect(
+        ctrl.saveSettings({ ...base, endpoint } as any)
+      ).rejects.toThrow('Недопустимый сервер авторизации')
+    }
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).endpoint).toBe(
+      'https://launcher.stalcraft.net'
+    )
+    await ctrl.saveSettings({ ...base, endpoint: ' https://launcher.stalcraftx.ru/ ' } as any)
+    expect(ctrl.getSnapshot().config.endpoint).toBe('https://launcher.stalcraftx.ru')
+  })
+
+  it('logs a warning and keeps a .bad backup when config.json is corrupt', () => {
+    writeFile(path.join(home, 'config.json'), '{broken json')
+    const ctrl = startController()
+    expect(fs.existsSync(path.join(home, 'config.json.bad'))).toBe(true)
+    expect(fs.readFileSync(path.join(home, 'config.json.bad'), 'utf8')).toBe('{broken json')
+    const logs = ctrl.getSnapshot().logs
+    expect(
+      logs.some(
+        (entry: any) => entry.level === 'warn' && entry.message.includes('config.json повреждён')
+      )
+    ).toBe(true)
+    expect(ctrl.getSnapshot().config.endpoint).toBe('https://launcher.stalcraft.net')
   })
 })
