@@ -29,6 +29,7 @@ import {
   type AppearancePatch
 } from './components/Modals'
 import { ProfileModal } from './components/ProfileModal'
+import { CalendarModal } from './components/CalendarModal'
 import { Icon, TooltipProvider } from './components/ui'
 import {
   backgroundById,
@@ -142,6 +143,7 @@ type ModalState =
   | { kind: 'help' }
   | { kind: 'steam' }
   | { kind: 'profile' }
+  | { kind: 'calendar' }
   | { kind: 'settings' }
   | { kind: 'update' }
   | { kind: 'about' }
@@ -541,6 +543,7 @@ export default function App(): React.JSX.Element {
           snapshot={snapshot}
           onHelp={() => setModal({ kind: 'help' })}
           onSettings={() => setModal({ kind: 'settings' })}
+          onCalendar={() => setModal({ kind: 'calendar' })}
           onSteamClick={() => setModal({ kind: 'steam' })}
           onUpdate={() => setModal({ kind: 'update' })}
           onAbout={() => setModal({ kind: 'about' })}
@@ -776,6 +779,14 @@ export default function App(): React.JSX.Element {
             config={snapshot.config}
             onClose={closeModal}
             onOpenSettings={() => setModal({ kind: 'settings' })}
+          />
+        ) : null}
+        {modal?.kind === 'calendar' ? (
+          <CalendarModal
+            rewards={snapshot.rewards}
+            cosmetics={snapshot.cosmetics}
+            config={snapshot.config}
+            onClose={closeModal}
           />
         ) : null}
         {modal?.kind === 'settings' ? (

@@ -299,7 +299,7 @@ function coerceConfig(data: Record<string, unknown>): Config {
   const cfg = defaultConfig()
   const base = cfg as unknown as Record<string, unknown>
   for (const key of Object.keys(cfg)) {
-    if (key === 'custom_backgrounds') continue
+    if (key === 'custom_backgrounds' || key === 'stalzone_token') continue
     if (!(key in data) || data[key] === null || data[key] === undefined) continue
     const defaults = base[key]
     const value = data[key]
@@ -317,6 +317,8 @@ function coerceConfig(data: Record<string, unknown>): Config {
 export class ConfigStore {
   readonly path: string
   config: Config
+  /** Plaintext STALZONE token found in config.json (legacy format, migrated to DPAPI). */
+  legacyToken = ''
 
   constructor(filePath?: string) {
     this.path = filePath || getRuntimePaths().configFile
@@ -341,9 +343,8 @@ export class ConfigStore {
     if (!cfg.install_id) {
       cfg.install_id = registryInstallId() || crypto.randomUUID()
     }
-    if (!cfg.stalzone_token) {
-      cfg.stalzone_token = (process.env.STALZONE_TOKEN || '').trim()
-    }
+    this.legacyToken = typeof data.stalzone_token === 'string' ? data.stalzone_token.trim() : ''
+    cfg.stalzone_token = ''
     if (!isKnownThemeId(cfg.theme)) cfg.theme = 'dark'
     const customIds = new Set(cfg.custom_backgrounds.map((item) => item.id))
     if (cfg.background !== 'theme') {
@@ -377,7 +378,10 @@ export class ConfigStore {
   save(): void {
     fs.mkdirSync(path.dirname(this.path), { recursive: true })
     const tmp = `${this.path}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(this.config, null, 2), 'utf8')
+    const payload: Record<string, unknown> = { ...this.config }
+    delete payload.stalzone_token
+    if (this.legacyToken) payload.stalzone_token = this.legacyToken
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8')
     fs.renameSync(tmp, this.path)
   }
 

@@ -7,6 +7,7 @@ export interface RuntimePaths {
   dataDir: string
   profilesFile: string
   rewardsFile: string
+  stalzoneTokenFile: string
   configFile: string
   logFile: string
   backgroundsDir: string
@@ -57,6 +58,7 @@ export function getRuntimePaths(): RuntimePaths {
     dataDir: dir,
     profilesFile: path.join(dir, 'profiles.dat'),
     rewardsFile: path.join(dir, 'rewards.dat'),
+    stalzoneTokenFile: path.join(dir, 'stalzone.dat'),
     configFile: path.join(dir, 'config.json'),
     logFile: path.join(dir, 'launcher.log'),
     backgroundsDir: path.join(dir, 'backgrounds'),

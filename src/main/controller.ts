@@ -7,13 +7,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { PALETTE as P } from '../shared/palette'
 import {
+  EVENT_DAYS,
   isCosmeticUnlocked,
   isKnownBackgroundId,
   isKnownFrameId,
   isKnownSnowfallId,
   isKnownThemeId,
   isKnownTitleId,
-  parseCustomBackgroundValue
+  parseCustomBackgroundValue,
+  rewardById,
+  rewardForDay
 } from '../shared/cosmetics'
 import { APP_DISPLAY_NAME, APP_VERSION } from '../shared/types'
 import type {
@@ -25,6 +28,7 @@ import type {
   CharacterProfileView,
   ChipView,
   Config,
+  ConfigView,
   CosmeticState,
   CurrentExboInfo,
   CustomBackground,
@@ -37,6 +41,7 @@ import type {
   Profile,
   ProfileStatusView,
   ProfileView,
+  RewardsState,
   SaveBackgroundInput,
   SettingsInput,
   StalzoneCharactersResult,
@@ -103,6 +108,7 @@ import {
   fetchStorm
 } from './storm'
 import * as steam from './steam'
+import { MAX_TOKEN_LENGTH, StalzoneTokenStore } from './token-store'
 import {
   BackgroundStore,
   sanitizeBackgroundName,
@@ -110,6 +116,7 @@ import {
   validateCompressedBackground
 } from './backgrounds'
 import { RewardsStore } from './rewards-store'
+import { RewardsClient, RewardsError } from './rewards'
 import {
   ConfigStore,
   MAX_CUSTOM_BACKGROUNDS,
@@ -138,6 +145,7 @@ const TRIM_UI_LOGS = 120
 const LOG_MAX_BYTES = 1_000_000
 const LOG_BACKUPS = 3
 const STORM_POLL_SECONDS = 30 * 60
+const REWARDS_STALE_MS = 6 * 60 * 60 * 1000
 /** How long a Steam launch may take to spawn the game before we give up. */
 const STEAM_LAUNCH_GRACE_MS = 30_000
 
@@ -279,8 +287,16 @@ export class AppController {
 
   private cfgStore!: ConfigStore
   private cfg!: Config
+  private tokenStore!: StalzoneTokenStore
   private profiles!: ProfileStore
   private rewardsStore!: RewardsStore
+  private rewardsClient!: RewardsClient
+  private rewardsError = ''
+  private rewardsOffline = false
+  private rewardsSyncing = false
+  private rewardsSyncPromise: Promise<void> | null = null
+  private rewardsClaimingDay: number | null = null
+  private rewardsApplyingId = ''
   private backgroundStore!: BackgroundStore
   private storeError = ''
   private install: GameInstall | null = null
@@ -343,7 +359,11 @@ export class AppController {
   start(): void {
     this.cfgStore = new ConfigStore()
     this.cfg = this.cfgStore.config
+    this.tokenStore = new StalzoneTokenStore()
+    if (this.tokenStore.loadError) this.log(this.tokenStore.loadError, 'warn')
+    this.migrateLegacyToken()
     this.rewardsStore = new RewardsStore()
+    this.rewardsClient = new RewardsClient({ store: this.rewardsStore })
     this.backgroundStore = new BackgroundStore()
     const reconciled = this.backgroundStore.reconcile(this.cfg.custom_backgrounds)
     const configPatch: Partial<Config> = {}
@@ -478,9 +498,34 @@ export class AppController {
     }
   }
 
+  private redactSecrets(text: string): string {
+    let out = text.replace(
+      /([?&](?:token|session|password|access_token)=)[^&\s]+/gi,
+      '$1<redacted>'
+    )
+    const secrets: string[] = []
+    const stored = this.tokenStore ? this.tokenStore.get() : ''
+    if (stored) secrets.push(stored)
+    const legacy = this.cfgStore ? this.cfgStore.legacyToken : ''
+    if (legacy) secrets.push(legacy)
+    const envToken = (process.env.STALZONE_TOKEN || '').trim()
+    if (envToken) secrets.push(envToken)
+    if (this.profiles) {
+      for (const profile of this.profiles.all()) {
+        if (profile.session) secrets.push(profile.session)
+        if (profile.password) secrets.push(profile.password)
+      }
+    }
+    for (const secret of secrets) {
+      if (secret.length < 4) continue
+      out = out.split(secret).join('<redacted>')
+    }
+    return out
+  }
+
   /** Log to file and append a UI line. */
   log(message: string, level: LogLevel = 'info'): void {
-    const text = String(message)
+    const text = this.redactSecrets(String(message))
     this.setupLogFile(text, level)
     const now = new Date()
     const stamp = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`
@@ -536,11 +581,35 @@ export class AppController {
   // ------------------------------------------------------------------
   // Settings helpers
   // ------------------------------------------------------------------
+  private stalzoneToken(): string {
+    const stored = this.tokenStore ? this.tokenStore.get() : ''
+    if (stored) return stored
+    const legacy = this.cfgStore ? this.cfgStore.legacyToken : ''
+    if (legacy) return legacy
+    return (process.env.STALZONE_TOKEN || '').trim()
+  }
+
+  private migrateLegacyToken(): void {
+    const legacy = this.cfgStore.legacyToken.trim()
+    if (!legacy) return
+    try {
+      if (!this.tokenStore.has()) this.tokenStore.set(legacy)
+      this.cfgStore.legacyToken = ''
+      this.cfgStore.save()
+      this.log('Токен API STALZONE перенесён в защищённое хранилище Windows.', 'ok')
+    } catch (exc) {
+      this.log(
+        `Не удалось перенести токен API STALZONE в защищённое хранилище: ${friendlyError(exc)} Токен оставлен в config.json без изменений.`,
+        'warn'
+      )
+    }
+  }
+
   private emissionRequestSettings(): { enabled: boolean; token: string; region: string } {
     const cfg = this.cfg
     return {
       enabled: Boolean(cfg.emission_enabled),
-      token: String(cfg.stalzone_token || '').trim(),
+      token: this.stalzoneToken(),
       region: String(cfg.emission_region || 'ru').trim().toLowerCase() || 'ru'
     }
   }
@@ -694,15 +763,22 @@ export class AppController {
     })
   }
 
+  private configView(): ConfigView {
+    const view: ConfigView = {
+      ...this.cfg,
+      custom_backgrounds: this.cfg.custom_backgrounds.map((item) => ({ ...item })),
+      has_stalzone_token: Boolean(this.stalzoneToken())
+    }
+    delete (view as Partial<Config>).stalzone_token
+    return view
+  }
+
   buildSnapshot(): AppSnapshot {
     if (!this.cfg || !this.profiles) throw new Error('Controller is not started')
     const profiles = this.normalizeSelection()
     return {
       version: APP_VERSION,
-      config: {
-        ...this.cfg,
-        custom_backgrounds: this.cfg.custom_backgrounds.map((item) => ({ ...item }))
-      },
+      config: this.configView(),
       install: this.install && this.install.isValid() ? { root: this.install.root } : null,
       profiles: profiles.map((profile) => this.profileToView(profile)),
       selectedLogin: this.selectedLogin,
@@ -732,7 +808,146 @@ export class AppController {
       },
       runningSteamId: this.runningSteamId,
       busySteamId: this.busySteamId,
-      cosmetics: this.cosmeticState()
+      cosmetics: this.cosmeticState(),
+      rewards: this.rewardsState()
+    }
+  }
+
+  private rewardsState(): RewardsState {
+    const calendar = this.rewardsClient ? this.rewardsClient.cachedCalendar() : null
+    const syncedAt = this.rewardsStore ? this.rewardsStore.getCalendarSyncedAt() : 0
+    const stale =
+      !calendar ||
+      (syncedAt > 0 && Date.now() - syncedAt > REWARDS_STALE_MS) ||
+      (this.rewardsOffline && Boolean(calendar))
+    const availableDay =
+      calendar && calendar.phase === 'active'
+        ? calendar.days.find((day) => day.status === 'available')?.day ?? null
+        : null
+    return {
+      calendar,
+      syncedAt,
+      stale,
+      offline: this.rewardsOffline,
+      syncing: this.rewardsSyncing,
+      claimingDay: this.rewardsClaimingDay,
+      applyingId: this.rewardsApplyingId,
+      error: this.rewardsError,
+      availableDay
+    }
+  }
+
+  getRewardsState(): RewardsState {
+    return this.rewardsState()
+  }
+
+  private toRewardsError(exc: unknown): RewardsError {
+    if (exc instanceof RewardsError) return exc
+    if (exc instanceof Error) {
+      return new RewardsError(exc.message || 'Не удалось выполнить запрос к серверу наград.')
+    }
+    return new RewardsError('Не удалось выполнить запрос к серверу наград.')
+  }
+
+  async rewardsSync(): Promise<RewardsState> {
+    if (!this.rewardsClient) throw new Error('Приложение ещё не готово')
+    if (this.rewardsSyncPromise) {
+      await this.rewardsSyncPromise
+      return this.rewardsState()
+    }
+    this.rewardsSyncing = true
+    this.rewardsError = ''
+    this.pushSnapshot()
+    const run = (async () => {
+      try {
+        await this.rewardsClient.sync()
+        this.rewardsOffline = false
+        this.rewardsError = ''
+      } catch (exc) {
+        const err = this.toRewardsError(exc)
+        this.rewardsError = err.message
+        this.rewardsOffline = err.offline
+      } finally {
+        this.rewardsSyncing = false
+        this.rewardsSyncPromise = null
+      }
+    })()
+    this.rewardsSyncPromise = run
+    await run
+    this.pushSnapshot()
+    return this.rewardsState()
+  }
+
+  async rewardsClaim(day: number): Promise<RewardsState> {
+    if (!this.rewardsClient) throw new Error('Приложение ещё не готово')
+    if (typeof day !== 'number' || !Number.isInteger(day) || day < 1 || day > EVENT_DAYS) {
+      throw new Error('Укажите день вахты от 1 до 31.')
+    }
+    const reward = rewardForDay(day)
+    if (!reward) throw new Error('Неизвестный день календаря.')
+    if (this.rewardsClaimingDay !== null) {
+      throw new Error('Получение награды уже выполняется.')
+    }
+    this.rewardsClaimingDay = day
+    this.rewardsError = ''
+    this.pushSnapshot()
+    try {
+      const result = await this.rewardsClient.claim(day)
+      this.rewardsOffline = false
+      this.rewardsError = ''
+      this.log(
+        result.alreadyClaimed
+          ? `Награда за ${day} января уже получена: «${reward.name}».`
+          : `Получена награда за ${day} января: «${reward.name}».`,
+        'ok'
+      )
+      return this.rewardsState()
+    } catch (exc) {
+      const err = this.toRewardsError(exc)
+      this.rewardsError = err.message
+      this.rewardsOffline = err.offline
+      throw new RewardsError(err.message, {
+        code: err.code,
+        status: err.status,
+        offline: err.offline
+      })
+    } finally {
+      this.rewardsClaimingDay = null
+      this.pushSnapshot()
+    }
+  }
+
+  async rewardsApply(rewardId: string): Promise<RewardsState> {
+    if (!this.cfg || !this.rewardsStore) throw new Error('Приложение ещё не готово')
+    const id = typeof rewardId === 'string' ? rewardId.trim() : ''
+    const reward = rewardById(id)
+    if (!reward) throw new Error('Неизвестная награда.')
+    if (!this.rewardsStore.isUnlocked(id)) {
+      throw new Error('Эта награда ещё не получена в календаре «Январская вахта».')
+    }
+    this.rewardsApplyingId = id
+    this.pushSnapshot()
+    try {
+      if (reward.kind === 'theme') {
+        this.cfgStore.update({ theme: reward.id, background: 'theme' })
+        this.cfg = this.cfgStore.config
+      } else if (reward.kind === 'background') {
+        this.cfgStore.update({ background: reward.id })
+        this.cfg = this.cfgStore.config
+      } else if (reward.kind === 'snowfall') {
+        this.cfgStore.update({ snow_effect: reward.id })
+        this.cfg = this.cfgStore.config
+      } else if (reward.kind === 'frame') {
+        this.rewardsStore.setSelection({ frame: reward.id })
+      } else if (reward.kind === 'title') {
+        this.rewardsStore.setSelection({ title: reward.id })
+      }
+      this.rewardsError = ''
+      this.log(`Применена награда «${reward.name}».`, 'ok')
+      return this.rewardsState()
+    } finally {
+      this.rewardsApplyingId = ''
+      this.pushSnapshot()
     }
   }
 
@@ -2238,7 +2453,7 @@ export class AppController {
   private stalzoneSettings(): { token: string; region: string } {
     const cfg = this.cfg
     return {
-      token: String(cfg.stalzone_token || '').trim(),
+      token: this.stalzoneToken(),
       region: String(cfg.emission_region || 'ru').trim().toLowerCase() || 'ru'
     }
   }
@@ -2612,8 +2827,15 @@ export class AppController {
       }
     }
 
+    if (input.stalzone_token !== undefined && typeof input.stalzone_token !== 'string') {
+      throw new Error('Некорректный токен API STALZONE.')
+    }
+    const clearToken = Boolean(input.clear_stalzone_token)
+    const newToken = typeof input.stalzone_token === 'string' ? input.stalzone_token.trim() : ''
+    if (newToken.length > MAX_TOKEN_LENGTH) throw new Error('Токен STALZONE слишком длинный.')
+
     const oldCfg = this.cfg
-    const oldToken = String(oldCfg.stalzone_token || '').trim()
+    const oldToken = this.stalzoneToken()
     const oldRegion =
       String(oldCfg.emission_region || 'ru')
         .trim()
@@ -2625,7 +2847,6 @@ export class AppController {
       oldStormRegion = oldRegion === 'eu' ? 'eu' : 'ru'
     }
 
-    const emissionToken = String(input.stalzone_token || '').trim()
     const emissionRegion = String(input.emission_region || '').trim().toLowerCase() || 'ru'
     const emissionEnabled = Boolean(input.emission_enabled)
     const emissionNotify = Boolean(input.emission_notify)
@@ -2634,8 +2855,6 @@ export class AppController {
     const stormEnabled = Boolean(input.storm_enabled)
     const stormNotify = Boolean(input.storm_notify)
 
-    const emissionChanged =
-      emissionToken !== oldToken || emissionRegion !== oldRegion || emissionEnabled !== oldEnabled
     const stormChanged = stormRegion !== oldStormRegion || stormEnabled !== oldStormEnabled
     const oldAutoCheck = Boolean(oldCfg.auto_check_updates)
     const autoCheckUpdates =
@@ -2705,6 +2924,18 @@ export class AppController {
         ? input.glass_panels
         : Boolean(oldCfg.glass_panels)
 
+    if (clearToken) {
+      this.tokenStore.clear()
+      this.cfgStore.legacyToken = ''
+    } else if (newToken) {
+      this.tokenStore.set(newToken)
+      this.cfgStore.legacyToken = ''
+    }
+    const emissionChanged =
+      this.stalzoneToken() !== oldToken ||
+      emissionRegion !== oldRegion ||
+      emissionEnabled !== oldEnabled
+
     this.cfgStore.update({
       game_root: gameRoot,
       launcher_root: launcherRoot,
@@ -2714,7 +2945,6 @@ export class AppController {
       allow_multiple_instances: Boolean(input.allow_multiple_instances),
       confirm_before_close: Boolean(input.confirm_before_close),
       auto_switch_steam: Boolean(input.auto_switch_steam),
-      stalzone_token: emissionToken,
       emission_region: emissionRegion,
       emission_enabled: emissionEnabled,
       emission_notify: emissionNotify,

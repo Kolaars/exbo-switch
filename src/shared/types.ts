@@ -1,11 +1,12 @@
 /** Data contracts shared by the Electron main process, preload and renderer. */
+import type { RewardKind } from './cosmetics'
 import type { CharacterStatView } from './stats'
 
 export type { CharacterStatView } from './stats'
 
 export const APP_NAME = 'ExboSwitch'
 export const APP_DISPLAY_NAME = 'EXBO Switch'
-export const APP_VERSION = '1.2.0'
+export const APP_VERSION = '1.3.0'
 
 export type LogLevel = 'info' | 'ok' | 'warn' | 'error'
 
@@ -62,6 +63,60 @@ export interface CosmeticState {
   unlocked: string[]
   frame: string
   title: string
+}
+
+export type CalendarPhase = 'before' | 'active' | 'ended'
+export type CalendarDayStatus = 'locked' | 'available' | 'claimed'
+
+export interface CalendarServerNow {
+  iso: string
+  unix_ms: number
+  date_msk: string
+  time_msk: string
+}
+
+export interface CalendarDayView {
+  day: number
+  reward_id: string
+  kind: RewardKind
+  title: string
+  status: CalendarDayStatus
+  claimed_at: string | null
+}
+
+export interface CalendarMilestoneView {
+  threshold: number
+  reward_id: string
+  kind: RewardKind
+  title: string
+  achieved: boolean
+  achieved_at: string | null
+}
+
+/** Validated payload of GET /v1/calendar returned by the rewards Worker. */
+export interface RewardsCalendar {
+  event_year: number
+  phase: CalendarPhase
+  now: CalendarServerNow
+  progress: {
+    claimed: number
+    total: number
+  }
+  days: CalendarDayView[]
+  milestones: CalendarMilestoneView[]
+  unlocked: string[]
+}
+
+export interface RewardsState {
+  calendar: RewardsCalendar | null
+  syncedAt: number
+  stale: boolean
+  offline: boolean
+  syncing: boolean
+  claimingDay: number | null
+  applyingId: string
+  error: string
+  availableDay: number | null
 }
 
 export interface BackgroundSource {
@@ -274,9 +329,12 @@ export interface SteamChipView {
   color: string
 }
 
+/** Renderer-safe config: the STALZONE token itself is never sent to the UI. */
+export type ConfigView = Omit<Config, 'stalzone_token'> & { has_stalzone_token: boolean }
+
 export interface AppSnapshot {
   version: string
-  config: Config
+  config: ConfigView
   install: { root: string } | null
   profiles: ProfileView[]
   selectedLogin: string
@@ -302,6 +360,7 @@ export interface AppSnapshot {
   runningSteamId: string
   busySteamId: string
   cosmetics: CosmeticState
+  rewards: RewardsState
 }
 
 export interface SteamAccountView extends SteamAccount {
@@ -340,7 +399,8 @@ export interface SettingsInput {
   allow_multiple_instances: boolean
   confirm_before_close: boolean
   auto_switch_steam: boolean
-  stalzone_token: string
+  stalzone_token?: string
+  clear_stalzone_token?: boolean
   emission_region: string
   emission_enabled: boolean
   emission_notify: boolean
@@ -456,4 +516,9 @@ export interface ExboSwitchApi {
   installUpdate(): Promise<void>
   skipUpdate(): Promise<UpdateView>
   openLink(kind: ExternalLinkKind): Promise<void>
+
+  rewardsGetState(): Promise<RewardsState>
+  rewardsSync(): Promise<RewardsState>
+  rewardsClaim(day: number): Promise<RewardsState>
+  rewardsApply(rewardId: string): Promise<RewardsState>
 }

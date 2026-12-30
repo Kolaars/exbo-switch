@@ -5,6 +5,7 @@ import { PALETTE as P } from '../src/shared/palette'
 import { BackgroundStore } from '../src/main/backgrounds'
 import { RewardsStore } from '../src/main/rewards-store'
 import { APP_VERSION } from '../src/shared/types'
+import { DAY_REWARDS, MILESTONE_REWARDS } from '../src/shared/cosmetics'
 import type { Config, ProfileView, SteamAccount, UpdateView } from '../src/shared/types'
 
 const m = vi.hoisted(() => {
@@ -1739,7 +1740,6 @@ describe('AppController settings and HWID', () => {
       allow_multiple_instances: true,
       confirm_before_close: true,
       auto_switch_steam: true,
-      stalzone_token: 'token-123',
       emission_region: 'eu',
       emission_enabled: true,
       emission_notify: true,
@@ -1747,7 +1747,13 @@ describe('AppController settings and HWID', () => {
       storm_enabled: true,
       storm_notify: false
     })
+    expect(saved.stalzone_token).toBeUndefined()
+    const savedToken = fs.readFileSync(path.join(home, 'stalzone.dat'))
+    expect(savedToken.length).toBeGreaterThan(0)
+    expect(savedToken.toString('utf8')).not.toContain('token-123')
     const snapshot = ctrl.getSnapshot()
+    expect(snapshot.config.has_stalzone_token).toBe(true)
+    expect(JSON.stringify(snapshot)).not.toContain('token-123')
     expect(snapshot.config.memory_mb).toBe(4096)
     expect(snapshot.chips.game).toMatchObject({ text: '●  Игра готова', color: P.GREEN })
     expect(snapshot.endpointLabel).toBe('launcher.stalcraftx.ru')
@@ -2903,6 +2909,237 @@ describe('AppController STALZONE profile', () => {
   })
 })
 
+// ---------------------------------------------------------------------------
+// Rewards calendar
+// ---------------------------------------------------------------------------
+function rewardsCalendarPayload(nowMs: number, claimed: number[] = []): any {
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  const msk = new Date(nowMs + 3 * 60 * 60 * 1000)
+  const start = Date.UTC(2027, 0, 1) - 3 * 60 * 60 * 1000
+  const end = Date.UTC(2027, 1, 1) - 3 * 60 * 60 * 1000
+  const phase = nowMs < start ? 'before' : nowMs >= end ? 'ended' : 'active'
+  const claimedSet = new Set(claimed)
+  return {
+    event_year: 2027,
+    phase,
+    now: {
+      iso: new Date(nowMs).toISOString(),
+      unix_ms: nowMs,
+      date_msk: `${msk.getUTCFullYear()}-${pad(msk.getUTCMonth() + 1)}-${pad(msk.getUTCDate())}`,
+      time_msk: `${pad(msk.getUTCHours())}:${pad(msk.getUTCMinutes())}:${pad(msk.getUTCSeconds())}`
+    },
+    progress: { claimed: claimed.length, total: 31 },
+    days: DAY_REWARDS.map((reward) => {
+      const day = reward.day as number
+      const isClaimed = claimedSet.has(day)
+      const dayStart = start + (day - 1) * 86400000
+      return {
+        day,
+        reward_id: reward.id,
+        kind: reward.kind,
+        title: reward.name,
+        status: isClaimed ? 'claimed' : phase === 'active' && nowMs >= dayStart ? 'available' : 'locked',
+        claimed_at: isClaimed ? new Date(nowMs).toISOString() : null
+      }
+    }),
+    milestones: MILESTONE_REWARDS.map((reward) => ({
+      threshold: reward.milestone,
+      reward_id: reward.id,
+      kind: reward.kind,
+      title: reward.name,
+      achieved: claimed.length >= (reward.milestone as number),
+      achieved_at:
+        claimed.length >= (reward.milestone as number) ? new Date(nowMs).toISOString() : null
+    })),
+    unlocked: [
+      ...DAY_REWARDS.filter((reward) => claimedSet.has(reward.day as number)).map((r) => r.id),
+      ...MILESTONE_REWARDS.filter((r) => claimed.length >= (r.milestone as number)).map((r) => r.id)
+    ]
+  }
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers }
+  })
+}
+
+describe('AppController rewards calendar', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+  let claimedDays: number[]
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2027-01-10T09:00:00.000Z'))
+    claimedDays = []
+    fetchMock = vi.fn(async (input: any, init?: any) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/v1/register') {
+        return jsonResponse({ user_id: 'u', token: 'a'.repeat(64), created: true })
+      }
+      if (url.pathname === '/v1/calendar') {
+        return jsonResponse(rewardsCalendarPayload(Date.now(), claimedDays))
+      }
+      if (url.pathname === '/v1/claim') {
+        const body = JSON.parse(String(init?.body))
+        const already = claimedDays.includes(body.day)
+        if (!already) claimedDays.push(body.day)
+        return jsonResponse({
+          already_claimed: already,
+          day: body.day,
+          reward_id: DAY_REWARDS[body.day - 1].id,
+          claimed_at: new Date(Date.now()).toISOString(),
+          calendar: rewardsCalendarPayload(Date.now(), claimedDays)
+        })
+      }
+      return jsonResponse({ error: { code: 'NOT_FOUND', message: 'not found' } }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('syncs the calendar, exposes state and caches unlocks', async () => {
+    writeConfig()
+    const ctrl = startController()
+    const initial = ctrl.getSnapshot().rewards
+    expect(initial).toMatchObject({
+      calendar: null,
+      stale: true,
+      offline: false,
+      syncing: false,
+      claimingDay: null,
+      applyingId: '',
+      error: '',
+      availableDay: null
+    })
+
+    const synced = await ctrl.rewardsSync()
+    expect(synced.calendar?.phase).toBe('active')
+    expect(synced.calendar?.progress).toEqual({ claimed: 0, total: 31 })
+    expect(synced.availableDay).toBe(1)
+    expect(synced.stale).toBe(false)
+    expect(synced.syncing).toBe(false)
+    expect(synced.syncedAt).toBe(Date.now())
+    expect(ctrl.getSnapshot().rewards.calendar?.days[0].status).toBe('available')
+
+    expect(String(fetchMock.mock.calls[0][0])).toBe('https://rewards.kolaars.ru/v1/register')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).device_id).toMatch(/^[a-f0-9]{64}$/)
+    expect(String(fetchMock.mock.calls[1][0])).toBe('https://rewards.kolaars.ru/v1/calendar')
+    const auth = (fetchMock.mock.calls[1][1].headers as Record<string, string>).Authorization
+    expect(auth).toBe('Bearer ' + 'a'.repeat(64))
+
+    const store = new RewardsStore()
+    expect(store.getToken()).toBe('a'.repeat(64))
+    expect(store.getCalendarSyncedAt()).toBe(Date.now())
+  })
+
+  it('claims a day, updates the cache and rejects invalid/future days', async () => {
+    writeConfig()
+    const ctrl = startController()
+    await expect(ctrl.rewardsClaim(1.5)).rejects.toThrow('день вахты от 1 до 31')
+    await expect(ctrl.rewardsClaim(32)).rejects.toThrow('день вахты от 1 до 31')
+
+    await ctrl.rewardsSync()
+    const state = await ctrl.rewardsClaim(1)
+    expect(state.calendar?.days[0].status).toBe('claimed')
+    expect(state.calendar?.days[0].claimed_at).not.toBeNull()
+    expect(state.availableDay).toBe(2)
+    expect(state.error).toBe('')
+    expect(new RewardsStore().getUnlocked()).toContain('new-year-night')
+    expect(
+      ctrl.getSnapshot().logs.some((entry) => entry.message.includes('Получена награда за 1 января'))
+    ).toBe(true)
+
+    const claimCalls = fetchMock.mock.calls.filter((call) => String(call[0]).endsWith('/v1/claim'))
+    expect(claimCalls).toHaveLength(1)
+    expect(JSON.parse(claimCalls[0][1].body)).toEqual({ day: 1 })
+
+    fetchMock.mockImplementationOnce(async () =>
+      jsonResponse(
+        { error: { code: 'DAY_LOCKED', message: 'Награда за 5 января ещё закрыта.' } },
+        409
+      )
+    )
+    await expect(ctrl.rewardsClaim(5)).rejects.toThrow('Награда за 5 января ещё закрыта.')
+    const failed = ctrl.getSnapshot().rewards
+    expect(failed.error).toBe('Награда за 5 января ещё закрыта.')
+    expect(failed.claimingDay).toBeNull()
+    expect(failed.calendar?.days[0].status).toBe('claimed')
+  })
+
+  it('keeps cached data offline and reports network errors', async () => {
+    writeConfig()
+    const ctrl = startController()
+    await ctrl.rewardsSync()
+    const cached = ctrl.getSnapshot().rewards.calendar
+
+    vi.setSystemTime(new Date('2027-01-10T20:00:00.000Z'))
+    fetchMock.mockImplementation(async () => {
+      throw new TypeError('fetch failed')
+    })
+    const offline = await ctrl.rewardsSync()
+    expect(offline.calendar).toEqual(cached)
+    expect(offline.offline).toBe(true)
+    expect(offline.error).toContain('Нет связи с сервером наград')
+    expect(offline.stale).toBe(true)
+
+    await expect(
+      (async () => {
+        fetchMock.mockImplementation(async () =>
+          jsonResponse({ error: { code: 'RATE_LIMITED', message: 'slow' } }, 429, {
+            'retry-after': '15'
+          })
+        )
+        return ctrl.rewardsClaim(1)
+      })()
+    ).rejects.toThrow(/через 15 с/)
+    expect(ctrl.getSnapshot().rewards.error).toContain('через 15 с')
+    expect(ctrl.getSnapshot().rewards.offline).toBe(false)
+  })
+
+  it('applies unlocked cosmetics and rejects locked ones', async () => {
+    writeConfig()
+    const ctrl = startController()
+    await ctrl.rewardsSync()
+    await expect(ctrl.rewardsApply('new-year-night')).rejects.toThrow(
+      'Эта награда ещё не получена'
+    )
+    await expect(ctrl.rewardsApply('missing')).rejects.toThrow('Неизвестная награда')
+    await expect(ctrl.rewardsApply('frame-snowflake')).rejects.toThrow('ещё не получена')
+
+    vi.setSystemTime(new Date('2027-01-31T17:00:00.000Z'))
+    for (const day of [1, 18, 5, 2, 4]) {
+      await ctrl.rewardsClaim(day)
+    }
+
+    await ctrl.rewardsApply('new-year-night')
+    expect(ctrl.getSnapshot().config).toMatchObject({ theme: 'new-year-night', background: 'theme' })
+    await ctrl.rewardsApply('aurora')
+    expect(ctrl.getSnapshot().config.background).toBe('aurora')
+    await ctrl.rewardsApply('snow-first')
+    expect(ctrl.getSnapshot().config.snow_effect).toBe('snow-first')
+    await ctrl.rewardsApply('frame-snowflake')
+    expect(ctrl.getSnapshot().cosmetics.frame).toBe('frame-snowflake')
+    await ctrl.rewardsApply('title-polar-explorer')
+    expect(ctrl.getSnapshot().cosmetics.title).toBe('title-polar-explorer')
+    expect(ctrl.getSnapshot().rewards.applyingId).toBe('')
+
+    const savedConfig = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(savedConfig).toMatchObject({
+      theme: 'new-year-night',
+      background: 'aurora',
+      snow_effect: 'snow-first'
+    })
+    const savedRewards = new RewardsStore().getSelection()
+    expect(savedRewards).toEqual({ frame: 'frame-snowflake', title: 'title-polar-explorer' })
+  })
+})
+
 // Small sanity check: ensure `newProfile` still matches expectations under mocks.
 describe('test harness sanity', () => {
   it('creates profiles with defaults', () => {
@@ -2911,5 +3148,98 @@ describe('test harness sanity', () => {
       license_accepted: true,
       remember_password: false
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// STALZONE token security (Phase 4.5)
+// ---------------------------------------------------------------------------
+describe('AppController STALZONE token security', () => {
+  it('migrates a legacy plaintext token to DPAPI and removes it from config.json', async () => {
+    writeConfig({ stalzone_token: 'legacy-token-123', emission_enabled: true })
+    const ctrl = startController()
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(saved.stalzone_token).toBeUndefined()
+    const raw = fs.readFileSync(path.join(home, 'stalzone.dat')).toString('utf8')
+    expect(raw).not.toContain('legacy-token-123')
+    const snapshot = ctrl.getSnapshot()
+    expect(snapshot.config.has_stalzone_token).toBe(true)
+    expect('stalzone_token' in (snapshot.config as any)).toBe(false)
+    expect(JSON.stringify(snapshot)).not.toContain('legacy-token-123')
+    await vi.waitFor(() => expect(m.fetchEmission).toHaveBeenCalledWith('legacy-token-123', 'ru'))
+  })
+
+  it('replaces and clears the token through saveSettings only', async () => {
+    writeConfig({ game_root: '' })
+    const ctrl = startController()
+    expect(ctrl.getSnapshot().config.has_stalzone_token).toBe(false)
+    await ctrl.saveSettings({ ...ctrl.getSnapshot().config, stalzone_token: 'first-token' } as any)
+    expect(ctrl.getSnapshot().config.has_stalzone_token).toBe(true)
+    await ctrl.saveSettings({
+      ...ctrl.getSnapshot().config,
+      stalzone_token: 'second-token'
+    } as any)
+    expect((ctrl as any).stalzoneToken()).toBe('second-token')
+    await ctrl.saveSettings({
+      ...ctrl.getSnapshot().config,
+      clear_stalzone_token: true
+    } as any)
+    expect(ctrl.getSnapshot().config.has_stalzone_token).toBe(false)
+    expect(fs.existsSync(path.join(home, 'stalzone.dat'))).toBe(false)
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(saved.stalzone_token).toBeUndefined()
+  })
+
+  it('keeps the legacy token on disk when DPAPI migration fails and reports it', () => {
+    writeConfig({ stalzone_token: '' })
+    const ctrl = startController()
+    ;(ctrl as any).tokenStore.set = () => {
+      throw new Error('DPAPI недоступен')
+    }
+    ;(ctrl as any).cfgStore.legacyToken = 'keep-me-token'
+    ;(ctrl as any).migrateLegacyToken()
+    expect((ctrl as any).cfgStore.legacyToken).toBe('keep-me-token')
+    ;(ctrl as any).cfgStore.save()
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'))
+    expect(saved.stalzone_token).toBe('keep-me-token')
+    const logs = ctrl.getSnapshot().logs
+    expect(
+      logs.some(
+        (entry: any) =>
+          entry.level === 'warn' && entry.message.includes('Не удалось перенести токен')
+      )
+    ).toBe(true)
+    expect(logs.map((entry: any) => entry.message).join('\n')).not.toContain('keep-me-token')
+    expect((ctrl as any).stalzoneToken()).toBe('keep-me-token')
+  })
+
+  it('rejects malformed token input from IPC', async () => {
+    writeConfig({ game_root: '' })
+    const ctrl = startController()
+    await expect(
+      ctrl.saveSettings({ ...ctrl.getSnapshot().config, stalzone_token: 123 } as any)
+    ).rejects.toThrow('Некорректный токен')
+    await expect(
+      ctrl.saveSettings({
+        ...ctrl.getSnapshot().config,
+        stalzone_token: 'a'.repeat(5000)
+      } as any)
+    ).rejects.toThrow('слишком длинный')
+  })
+
+  it('redacts tokens and sessions from log messages and the log file', () => {
+    writeConfig({ stalzone_token: 'secret-token-xyz' })
+    const ctrl = startController()
+    ;(ctrl as any).log('token secret-token-xyz and ?session=abcdef', 'warn')
+    const messages = ctrl
+      .getSnapshot()
+      .logs.map((entry: any) => entry.message)
+      .join('\n')
+    expect(messages).not.toContain('secret-token-xyz')
+    expect(messages).not.toContain('session=abcdef')
+    expect(messages).toContain('<redacted>')
+    const logFile = fs.readFileSync(path.join(home, 'launcher.log'), 'utf8')
+    expect(logFile).not.toContain('secret-token-xyz')
+    expect(logFile).not.toContain('session=abcdef')
   })
 })

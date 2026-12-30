@@ -366,16 +366,36 @@ describe('ConfigStore (config.json compatibility)', () => {
     expect(new ConfigStore(file).config.last_profile).toBe('bob')
   })
 
-  it('fills an empty stalzone_token from STALZONE_TOKEN but keeps a stored token', () => {
+  it('keeps legacy stalzone_token out of config and ignores STALZONE_TOKEN', () => {
     const dir = tempDir()
+    const savedEnv = process.env.STALZONE_TOKEN
     process.env.STALZONE_TOKEN = '  env-token  '
-    const empty = path.join(dir, 'empty.json')
-    writeFile(empty, JSON.stringify(makeConfigWithDefaults({ stalzone_token: '' })))
-    expect(new ConfigStore(empty).config.stalzone_token).toBe('env-token')
+    try {
+      const empty = path.join(dir, 'empty.json')
+      writeFile(empty, JSON.stringify(makeConfigWithDefaults({ stalzone_token: '' })))
+      const emptyStore = new ConfigStore(empty)
+      expect(emptyStore.config.stalzone_token).toBe('')
+      expect(emptyStore.legacyToken).toBe('')
 
-    const stored = path.join(dir, 'stored.json')
-    writeFile(stored, JSON.stringify(makeConfigWithDefaults({ stalzone_token: 'saved-token' })))
-    expect(new ConfigStore(stored).config.stalzone_token).toBe('saved-token')
+      const stored = path.join(dir, 'stored.json')
+      writeFile(stored, JSON.stringify(makeConfigWithDefaults({ stalzone_token: 'saved-token' })))
+      const storedStore = new ConfigStore(stored)
+      expect(storedStore.config.stalzone_token).toBe('')
+      expect(storedStore.legacyToken).toBe('saved-token')
+
+      storedStore.update({ memory_mb: 4096 })
+      const stillLegacy = JSON.parse(fs.readFileSync(stored, 'utf8'))
+      expect(stillLegacy.stalzone_token).toBe('saved-token')
+
+      storedStore.legacyToken = ''
+      storedStore.save()
+      const migrated = JSON.parse(fs.readFileSync(stored, 'utf8'))
+      expect(migrated.stalzone_token).toBeUndefined()
+      expect(migrated.memory_mb).toBe(4096)
+    } finally {
+      if (savedEnv === undefined) delete process.env.STALZONE_TOKEN
+      else process.env.STALZONE_TOKEN = savedEnv
+    }
   })
 
   it('normalizes emission and storm regions', () => {

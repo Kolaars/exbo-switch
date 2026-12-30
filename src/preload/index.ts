@@ -10,6 +10,7 @@ import type {
   ExboSwitchApi,
   ExternalLinkKind,
   IpcResult,
+  RewardsState,
   SaveBackgroundInput,
   SettingsInput,
   ShortcutName,
@@ -94,7 +95,12 @@ const api: ExboSwitchApi = {
   downloadUpdate: () => invoke<UpdateView>('api:downloadUpdate'),
   installUpdate: () => invoke<void>('api:installUpdate'),
   skipUpdate: () => invoke<UpdateView>('api:skipUpdate'),
-  openLink: (kind: ExternalLinkKind) => invoke<void>('api:openLink', kind)
+  openLink: (kind: ExternalLinkKind) => invoke<void>('api:openLink', kind),
+
+  rewardsGetState: () => invoke<RewardsState>('rewards:getState'),
+  rewardsSync: () => invoke<RewardsState>('rewards:sync'),
+  rewardsClaim: (day: number) => invoke<RewardsState>('rewards:claim', day),
+  rewardsApply: (rewardId: string) => invoke<RewardsState>('rewards:apply', rewardId)
 }
 
 contextBridge.exposeInMainWorld('exboswitch', api)

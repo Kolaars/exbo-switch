@@ -1,0 +1,14 @@
+name = "exboswitch-rewards"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+workers_dev = true
+
+routes = [
+  { pattern = "rewards.kolaars.ru", custom_domain = true }
+]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "exboswitch-rewards"
+# Replace with the id printed by `wrangler d1 create exboswitch-rewards`.
+database_id = "b3bfd10a-a8fb-4035-83c4-9ac07072b199"

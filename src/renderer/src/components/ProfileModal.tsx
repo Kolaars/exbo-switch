@@ -13,7 +13,7 @@ import type {
   CharacterClanView,
   CharacterProfileView,
   CharacterSummary,
-  Config
+  ConfigView
 } from '../../../shared/types'
 import { Icon, Modal, Spinner } from './ui'
 
@@ -243,12 +243,12 @@ export function ProfileModal({
   onClose,
   onOpenSettings
 }: {
-  config: Config
+  config: ConfigView
   onClose: () => void
   onOpenSettings: () => void
 }): React.JSX.Element {
   const mounted = useMounted()
-  const token = String(config.stalzone_token || '').trim()
+  const token = Boolean(config.has_stalzone_token)
   const region = String(config.emission_region || 'ru').trim().toLowerCase() || 'ru'
 
   const [query, setQuery] = useState('')

@@ -9,3 +9,4 @@ ExboSwitch.exe
 Thumbs.db
 .env
 .env.local
+.wrangler/

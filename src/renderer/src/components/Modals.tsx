@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
-  Config,
+  ConfigView,
   CosmeticState,
   CurrentExboInfo,
   ExternalLinkKind,
@@ -1649,6 +1649,7 @@ interface SettingsForm {
   confirm_before_close: boolean
   auto_switch_steam: boolean
   stalzone_token: string
+  clear_stalzone_token: boolean
   emission_region: string
   emission_enabled: boolean
   emission_notify: boolean
@@ -1667,7 +1668,7 @@ interface SettingsForm {
   title: string
 }
 
-function initialForm(cfg: Config, installRoot: string, cosmetics: CosmeticState): SettingsForm {
+function initialForm(cfg: ConfigView, installRoot: string, cosmetics: CosmeticState): SettingsForm {
   const emissionRegion = (cfg.emission_region || 'ru').trim().toLowerCase()
   const normalizedEmission = EMISSION_REGIONS.includes(emissionRegion) ? emissionRegion : 'ru'
   let stormRegion = String(cfg.storm_region || '')
@@ -1683,7 +1684,8 @@ function initialForm(cfg: Config, installRoot: string, cosmetics: CosmeticState)
     close_running: !cfg.allow_multiple_instances,
     confirm_before_close: Boolean(cfg.confirm_before_close),
     auto_switch_steam: Boolean(cfg.auto_switch_steam),
-    stalzone_token: cfg.stalzone_token || '',
+    stalzone_token: '',
+    clear_stalzone_token: false,
     emission_region: normalizedEmission,
     emission_enabled: Boolean(cfg.emission_enabled),
     emission_notify: Boolean(cfg.emission_notify),
@@ -1713,7 +1715,7 @@ export function SettingsModal({
   onOpenAbout,
   onClose
 }: {
-  config: Config
+  config: ConfigView
   cosmetics: CosmeticState
   installRoot: string
   update: UpdateView
@@ -2040,7 +2042,8 @@ export function SettingsModal({
         allow_multiple_instances: !form.close_running,
         confirm_before_close: form.confirm_before_close,
         auto_switch_steam: form.auto_switch_steam,
-        stalzone_token: form.stalzone_token.trim(),
+        stalzone_token: form.clear_stalzone_token ? '' : form.stalzone_token.trim(),
+        clear_stalzone_token: form.clear_stalzone_token,
         emission_region: form.emission_region,
         emission_enabled: form.emission_enabled,
         emission_notify: form.emission_notify,
@@ -2617,15 +2620,25 @@ export function SettingsModal({
 
         <Field
           label="Токен API STALZONE (статус выброса)"
-          hint="Нужен для запроса eapi.stalzone.net/{регион}/emission и профиля персонажа. Хранится в config.json в открытом виде."
+          hint={
+            config.has_stalzone_token
+              ? 'Нужен для запроса eapi.stalzone.net/{регион}/emission и профиля персонажа. Токен хранится в защищённом хранилище Windows (DPAPI) и не показывается повторно.'
+              : 'Нужен для запроса eapi.stalzone.net/{регион}/emission и профиля персонажа. Токен хранится в защищённом хранилище Windows (DPAPI).'
+          }
         >
           <div className="input-row">
             <input
               className="input mono"
               type={tokenVisible ? 'text' : 'password'}
               value={form.stalzone_token}
-              disabled={saving}
-              placeholder="eyJ..."
+              disabled={saving || form.clear_stalzone_token}
+              placeholder={
+                form.clear_stalzone_token
+                  ? 'Токен будет удалён при сохранении'
+                  : config.has_stalzone_token
+                    ? 'Токен сохранён — введите новый, чтобы заменить'
+                    : 'eyJ...'
+              }
               spellCheck={false}
               autoComplete="off"
               onChange={(e) => update('stalzone_token', e.target.value)}
@@ -2638,6 +2651,20 @@ export function SettingsModal({
             >
               {tokenVisible ? 'Скрыть' : 'Показать'}
             </button>
+            {config.has_stalzone_token ? (
+              <button
+                type="button"
+                className="btn btn-danger"
+                tabIndex={-1}
+                disabled={saving}
+                onClick={() => {
+                  update('stalzone_token', '')
+                  update('clear_stalzone_token', !form.clear_stalzone_token)
+                }}
+              >
+                {form.clear_stalzone_token ? 'Оставить токен' : 'Удалить токен'}
+              </button>
+            ) : null}
           </div>
         </Field>
 

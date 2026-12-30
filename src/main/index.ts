@@ -27,6 +27,24 @@ const isDev = !app.isPackaged
 let mainWindow: BrowserWindow | null = null
 let controller: AppController | null = null
 
+const ALLOWED_EXTERNAL_HOSTS = new Set([
+  'exbo.kolaars.ru',
+  'github.com',
+  'www.github.com',
+  'api.github.com'
+])
+
+function isAllowedExternalUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'https:' && ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+
+
 function applyRuntimePaths(): void {
   if (isDev) {
     const root = process.cwd()
@@ -45,7 +63,8 @@ function applyRuntimePaths(): void {
 }
 
 function handle<T>(channel: string, fn: (...args: any[]) => T | Promise<T>): void {
-  ipcMain.handle(channel, async (_event, ...args: any[]): Promise<IpcResult<T>> => {
+  ipcMain.handle(channel, async (event, ...args: any[]): Promise<IpcResult<T>> => {
+    if (!trustedWindow(event)) return { ok: false, error: 'Доступ запрещён' }
     try {
       const value = await fn(...args)
       return { ok: true, value }
@@ -174,8 +193,14 @@ function registerIpc(): void {
   handle<UpdateView>('api:skipUpdate', () => ctrl().skipUpdate())
   handle<void>('api:openLink', async (kind: ExternalLinkKind) => {
     const url = ctrl().externalUrl(kind)
+    if (!/^https:\/\//i.test(url)) throw new Error('Недопустимая ссылка.')
     await shell.openExternal(url)
   })
+
+  handle('rewards:getState', () => ctrl().getRewardsState())
+  handle('rewards:sync', () => ctrl().rewardsSync())
+  handle('rewards:claim', (day: number) => ctrl().rewardsClaim(day))
+  handle('rewards:apply', (rewardId: string) => ctrl().rewardsApply(rewardId))
 }
 
 function createDialogs(): ControllerDialogs {
@@ -232,7 +257,7 @@ function createWindow(): void {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       spellcheck: false
     }
   })
@@ -256,8 +281,11 @@ function createWindow(): void {
     mainWindow = null
   })
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url)
+    if (isAllowedExternalUrl(url)) void shell.openExternal(url)
     return { action: 'deny' }
+  })
+  mainWindow.webContents.on('will-navigate', (event) => {
+    event.preventDefault()
   })
   mainWindow.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return

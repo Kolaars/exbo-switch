@@ -66,6 +66,7 @@ export function TitleBar({
   snapshot,
   onHelp,
   onSettings,
+  onCalendar,
   onSteamClick,
   onUpdate,
   onAbout
@@ -73,6 +74,7 @@ export function TitleBar({
   snapshot: AppSnapshot
   onHelp: () => void
   onSettings: () => void
+  onCalendar: () => void
   onSteamClick: () => void
   onUpdate: () => void
   onAbout: () => void
@@ -165,6 +167,25 @@ export function TitleBar({
       </div>
 
       <div className="top-actions">
+        <Tip
+          text={
+            snapshot.rewards.availableDay
+              ? `Календарь «Январская вахта»: доступна награда за ${snapshot.rewards.availableDay} января.`
+              : 'Календарь «Январская вахта»: ежедневные награды с 1 по 31 января 2027.'
+          }
+        >
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm top-btn top-btn-calendar"
+            onClick={onCalendar}
+          >
+            <Icon name="calendar" size={15} />
+            <span className="top-btn-label">Календарь</span>
+            {snapshot.rewards.availableDay ? (
+              <span className="top-btn-dot" aria-label="Есть доступная награда" />
+            ) : null}
+          </button>
+        </Tip>
         <Tip text="Как пользоваться лаунчером: 4 шага и горячие клавиши.">
           <button type="button" className="btn btn-ghost btn-sm top-btn" onClick={onHelp}>
             <Icon name="help" size={15} />
