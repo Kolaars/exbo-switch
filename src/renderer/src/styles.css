@@ -825,14 +825,22 @@ img {
 }
 
 .hero-bg:not(.classic)::before {
-  background: linear-gradient(
-    180deg,
-    rgb(var(--bg-rgb) / 0.55) 0%,
-    rgb(var(--bg-rgb) / 0.16) 22%,
-    transparent 56%,
-    rgb(var(--bg-rgb) / 0.5) 82%,
-    rgb(var(--bg-rgb) / 0.92) 100%
-  );
+  background:
+    radial-gradient(
+      110% 80% at 0% 0%,
+      rgb(var(--bg-rgb) / 0.7) 0%,
+      rgb(var(--bg-rgb) / 0.3) 34%,
+      transparent 62%
+    ),
+    linear-gradient(
+      180deg,
+      rgb(var(--bg-rgb) / 0.72) 0%,
+      rgb(var(--bg-rgb) / 0.42) 18%,
+      rgb(var(--bg-rgb) / 0.14) 36%,
+      transparent 58%,
+      rgb(var(--bg-rgb) / 0.5) 82%,
+      rgb(var(--bg-rgb) / 0.92) 100%
+    );
 }
 
 .hero-bg:not(.classic)::after {
@@ -1554,6 +1562,7 @@ img {
   letter-spacing: -0.035em;
   color: var(--text-strong);
   white-space: nowrap;
+  text-shadow: 0 2px 18px rgb(0 0 0 / 0.45);
 }
 
 .wordmark-slashes {
@@ -1591,10 +1600,13 @@ img {
   font-weight: 450;
   line-height: 1.4;
   letter-spacing: -0.003em;
-  color: var(--muted);
+  color: var(--text-soft);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-shadow:
+    0 1px 2px rgb(0 0 0 / 0.7),
+    0 2px 14px rgb(0 0 0 / 0.55);
 }
 
 /* Detail card ----------------------------------------------------------- */
