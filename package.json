@@ -49,6 +49,12 @@
     "vite": "8.4.6",
     "vitest": "5.1.2"
   },
+  "overrides": {
+    "tar": "^8.2.3",
+    "minimatch@9.0.9": "^11.0.31",
+    "minimatch@10.2.6": "^11.0.31",
+    "semver@7.7.4": "^7.8.6"
+  },
   "build": {
     "appId": "ru.exbo.exboswitch",
     "productName": "ExboSwitch",
