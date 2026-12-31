@@ -6,7 +6,7 @@ export type { CharacterStatView } from './stats'
 
 export const APP_NAME = 'ExboSwitch'
 export const APP_DISPLAY_NAME = 'EXBO Switch'
-export const APP_VERSION = '1.3.0'
+export const APP_VERSION = '1.3.1'
 
 export type LogLevel = 'info' | 'ok' | 'warn' | 'error'
 
