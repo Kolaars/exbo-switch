@@ -5511,6 +5511,12 @@ img {
   line-height: 1.45;
 }
 
+.cal-banner-success {
+  border-color: rgb(var(--green-rgb) / 0.35);
+  background: var(--green-soft);
+  color: var(--green);
+}
+
 .cal-note {
   padding: var(--space-2) var(--space-3);
   margin-bottom: var(--space-3);
@@ -5649,13 +5655,22 @@ img {
 .cal-milestone {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   padding: 4px 10px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--muted);
   font-size: 11.5px;
+  max-width: 100%;
+}
+
+.cal-milestone > span {
+  min-width: 0;
+}
+
+.cal-milestone-apply {
+  flex-shrink: 0;
 }
 
 .cal-milestone-done {
@@ -5784,6 +5799,20 @@ img {
 
 .cal-preview-snow {
   color: var(--ice);
+}
+
+.cal-preview-snow-first {
+  background:
+    radial-gradient(circle at 30% 20%, rgb(var(--ice-rgb) / 0.14), transparent 60%),
+    var(--surface);
+}
+
+.cal-preview-snow-blizzard {
+  color: var(--text-strong);
+  border-color: rgb(var(--ice-rgb) / 0.35);
+  background:
+    linear-gradient(135deg, rgb(var(--ice-rgb) / 0.24), rgb(var(--accent-rgb) / 0.14)),
+    var(--surface);
 }
 
 .cal-avatar {

@@ -120,6 +120,7 @@ interface RecordedRequest {
   method: string
   auth: string
   body: Record<string, unknown> | null
+  redirect: string
 }
 
 function createFakeServer(now: () => number) {
@@ -138,7 +139,13 @@ function createFakeServer(now: () => number) {
     const auth = headers.get('authorization') || ''
     let body: Record<string, unknown> | null = null
     if (typeof init?.body === 'string') body = JSON.parse(init.body)
-    const req: RecordedRequest = { path: url.pathname, method, auth, body }
+    const req: RecordedRequest = {
+      path: url.pathname,
+      method,
+      auth,
+      body,
+      redirect: String(init?.redirect ?? '')
+    }
     requests.push(req)
     if (intercept) {
       const injected = await intercept(req)
@@ -270,6 +277,47 @@ describe('rewards client helpers', () => {
       DEFAULT_REWARDS_URL
     )
     expect(rewardsBaseUrl({ EXBOSWITCH_REWARDS_URL: 'not a url' })).toBe(DEFAULT_REWARDS_URL)
+    expect(
+      rewardsBaseUrl(
+        { EXBOSWITCH_REWARDS_URL: 'http://127.0.0.1:8787/' },
+        { packaged: true }
+      )
+    ).toBe(DEFAULT_REWARDS_URL)
+    expect(
+      rewardsBaseUrl(
+        { EXBOSWITCH_REWARDS_URL: 'https://staging.example.test/api///' },
+        { packaged: true }
+      )
+    ).toBe('https://staging.example.test/api')
+  })
+
+  it('ignores an http override in packaged mode and uses redirect error for authorized requests', async () => {
+    const saved = process.env.EXBOSWITCH_REWARDS_URL
+    process.env.EXBOSWITCH_REWARDS_URL = 'http://127.0.0.1:8787/'
+    try {
+      const file = tempFile()
+      const packaged = new RewardsClient({
+        store: new RewardsStore(file),
+        packaged: true
+      })
+      expect(packaged.getBaseUrl()).toBe(DEFAULT_REWARDS_URL)
+      const dev = new RewardsClient({ store: new RewardsStore(file), packaged: false })
+      expect(dev.getBaseUrl()).toBe('http://127.0.0.1:8787')
+    } finally {
+      if (saved === undefined) delete process.env.EXBOSWITCH_REWARDS_URL
+      else process.env.EXBOSWITCH_REWARDS_URL = saved
+    }
+
+    const now = mskMs(2027, 1, 10, 12, 0, 0)
+    const server = createFakeServer(() => now)
+    const { client } = createClient(server, { now: () => now })
+    await client.sync()
+    await client.claim(1)
+    expect(server.requests.map((req) => `${req.method} ${req.path} ${req.redirect}`)).toEqual([
+      'POST /v1/register follow',
+      'GET /v1/calendar error',
+      'POST /v1/claim error'
+    ])
   })
 
   it('validates and normalizes a calendar payload', () => {

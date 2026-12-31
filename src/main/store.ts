@@ -9,6 +9,7 @@ import {
   isKnownThemeId,
   parseCustomBackgroundValue
 } from '../shared/cosmetics'
+import { DEFAULT_ENDPOINT, normalizeEndpoint } from '../shared/endpoints'
 import * as dpapi from './dpapi'
 import { StoreError } from './errors'
 import { appDir, getRuntimePaths } from './paths'
@@ -263,7 +264,7 @@ export function defaultConfig(): Config {
   return {
     game_root: '',
     launcher_root: '',
-    endpoint: 'https://launcher.stalcraft.net',
+    endpoint: DEFAULT_ENDPOINT,
     memory_mb: 3072,
     hwid: '',
     install_id: '',
@@ -319,6 +320,7 @@ export class ConfigStore {
   config: Config
   /** Plaintext STALZONE token found in config.json (legacy format, migrated to DPAPI). */
   legacyToken = ''
+  loadError = ''
 
   constructor(filePath?: string) {
     this.path = filePath || getRuntimePaths().configFile
@@ -326,20 +328,32 @@ export class ConfigStore {
   }
 
   load(): Config {
+    this.loadError = ''
     let data: Record<string, unknown> = {}
     if (fs.existsSync(this.path)) {
       try {
         let text = fs.readFileSync(this.path, 'utf8')
         if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
         const parsed = JSON.parse(text)
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          data = parsed as Record<string, unknown>
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('invalid config')
         }
+        data = parsed as Record<string, unknown>
       } catch {
+        const backup = `${this.path}.bad`
+        try {
+          if (fs.existsSync(backup)) fs.unlinkSync(backup)
+          fs.renameSync(this.path, backup)
+        } catch {
+          // ignore backup errors
+        }
         data = {}
+        this.loadError =
+          'Файл настроек config.json повреждён. Он сохранён как config.json.bad, настройки сброшены к значениям по умолчанию.'
       }
     }
     const cfg = coerceConfig(data)
+    cfg.endpoint = normalizeEndpoint(cfg.endpoint) ?? DEFAULT_ENDPOINT
     if (!cfg.install_id) {
       cfg.install_id = registryInstallId() || crypto.randomUUID()
     }

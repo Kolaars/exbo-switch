@@ -92,11 +92,9 @@ function errorResponse(error) {
   )
 }
 
-function clientIp(request) {
+export function clientIp(request) {
   const direct = request.headers.get('cf-connecting-ip')
   if (direct && direct.trim()) return direct.trim()
-  const forwarded = request.headers.get('x-forwarded-for')
-  if (forwarded && forwarded.trim()) return forwarded.split(',')[0].trim()
   return 'local'
 }
 

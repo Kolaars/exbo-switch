@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  CalendarDayStatus,
   CalendarDayView,
   ConfigView,
   CosmeticState,
@@ -9,6 +10,7 @@ import {
   EVENT_DAYS,
   MILESTONE_REWARDS,
   rewardById,
+  rewardForDay,
   type RewardKind
 } from '../../../shared/cosmetics'
 import { backgroundById, backgroundStyle } from '../backgrounds'
@@ -32,6 +34,12 @@ const KIND_ICON: Record<RewardKind, IconName> = {
 }
 
 const WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
+
+const DAY_STATUS_LABEL: Record<CalendarDayStatus, string> = {
+  locked: 'закрыто',
+  available: 'можно забрать',
+  claimed: 'получено'
+}
 
 function errorText(exc: unknown): string {
   if (exc instanceof Error && exc.message) return exc.message
@@ -107,9 +115,13 @@ function RewardPreview({
       </div>
     )
   }
+  const blizzard = rewardId === 'snow-blizzard'
   return (
-    <div className="cal-preview-snow cal-preview-snow-first" aria-hidden="true">
-      <Icon name="snowflake" size={26} />
+    <div
+      className={`cal-preview-snow ${blizzard ? 'cal-preview-snow-blizzard' : 'cal-preview-snow-first'}`}
+      aria-hidden="true"
+    >
+      <Icon name={blizzard ? 'sparkles' : 'snowflake'} size={26} />
     </div>
   )
 }
@@ -134,7 +146,8 @@ export function CalendarModal({
   }, [])
   const calendar = rewards.calendar
   const [selectedDay, setSelectedDay] = useState<number | null>(null)
-  const [message, setMessage] = useState<string | null>(null)
+  const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'error' } | null>(null)
+  const [claimSuccess, setClaimSuccess] = useState<string | null>(null)
   const [syncedOnce, setSyncedOnce] = useState(false)
 
   const initialAvailable = useMemo(() => {
@@ -157,10 +170,10 @@ export function CalendarModal({
   const sync = useCallback(async (): Promise<void> => {
     try {
       await window.exboswitch.rewardsSync()
-      if (mounted.current) setMessage(null)
+      if (mounted.current) setNotice(null)
       setSyncedOnce(true)
     } catch (exc) {
-      if (mounted.current) setMessage(errorText(exc))
+      if (mounted.current) setNotice({ text: errorText(exc), tone: 'error' })
     }
   }, [])
 
@@ -170,22 +183,29 @@ export function CalendarModal({
   }, [calendar, rewards.stale, sync, syncedOnce])
 
   const claim = async (day: number): Promise<void> => {
-    setMessage(null)
+    setNotice(null)
+    setClaimSuccess(null)
     try {
       await window.exboswitch.rewardsClaim(day)
-      if (mounted.current) setSelectedDay(day)
+      if (mounted.current) {
+        setSelectedDay(day)
+        const reward = rewardForDay(day)
+        setClaimSuccess(
+          `Награда «${reward?.name ?? `день ${day}`}» получена! Её можно применить сейчас или позже в настройках «Внешний вид».`
+        )
+      }
     } catch (exc) {
-      if (mounted.current) setMessage(errorText(exc))
+      if (mounted.current) setNotice({ text: errorText(exc), tone: 'error' })
     }
   }
 
   const apply = async (rewardId: string): Promise<void> => {
-    setMessage(null)
+    setNotice(null)
     try {
       await window.exboswitch.rewardsApply(rewardId)
-      if (mounted.current) setMessage('Награда применена.')
+      if (mounted.current) setNotice({ text: 'Награда применена.', tone: 'ok' })
     } catch (exc) {
-      if (mounted.current) setMessage(errorText(exc))
+      if (mounted.current) setNotice({ text: errorText(exc), tone: 'error' })
     }
   }
 
@@ -234,7 +254,7 @@ export function CalendarModal({
 
   const footer = (
     <div className="cal-footer">
-      <StatusLine status={message ? { text: message, tone: 'error' } : null} />
+      <StatusLine status={notice ? { text: notice.text, tone: notice.tone } : null} />
       <div className="cal-footer-actions">
         <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={sync}>
           {rewards.syncing ? <Spinner size={12} /> : <Icon name="refresh" size={12} />}
@@ -292,6 +312,13 @@ export function CalendarModal({
         </div>
       ) : null}
 
+      {claimSuccess ? (
+        <div className="cal-banner cal-banner-success" role="status" aria-live="polite">
+          <Icon name="check" size={14} />
+          <span>{claimSuccess}</span>
+        </div>
+      ) : null}
+
       {!calendar && rewards.syncing ? (
         <div className="cal-loading">
           <Spinner size={16} /> Загружаю календарь…
@@ -337,8 +364,11 @@ export function CalendarModal({
                           type="button"
                           className={`cal-day cal-day-${status}${isSelected ? ' cal-day-selected' : ''}`}
                           aria-pressed={isSelected}
-                          aria-label={`День ${day}: ${item?.title ?? ''}, ${status}`}
-                          onClick={() => setSelectedDay(day)}
+                          aria-label={`День ${day}: ${item?.title ?? ''}, ${DAY_STATUS_LABEL[status]}`}
+                          onClick={() => {
+                            setSelectedDay(day)
+                            setClaimSuccess(null)
+                          }}
                         >
                           <span className="cal-day-number">{day}</span>
                           <span className="cal-day-mark" aria-hidden="true">
@@ -363,6 +393,7 @@ export function CalendarModal({
                     (entry) => entry.threshold === milestone.milestone
                   )
                   const achieved = Boolean(view?.achieved)
+                  const applied = isApplied(milestone.id, milestone.kind)
                   return (
                     <div
                       key={milestone.id}
@@ -373,6 +404,21 @@ export function CalendarModal({
                         {milestone.milestone} {pluralDays(milestone.milestone as number)} —{' '}
                         {milestone.name}
                       </span>
+                      {achieved ? (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs cal-milestone-apply"
+                          disabled={busy || applied}
+                          onClick={() => void apply(milestone.id)}
+                        >
+                          {rewards.applyingId === milestone.id ? (
+                            <Spinner size={10} />
+                          ) : (
+                            <Icon name={KIND_ICON[milestone.kind]} size={11} />
+                          )}
+                          {applied ? 'Применено' : 'Применить'}
+                        </button>
+                      ) : null}
                     </div>
                   )
                 })}

@@ -26,6 +26,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "test:watch": "vitest",
+    "rewards:check": "node scripts/check-rewards-sync.mjs",
     "prepackage": "node scripts/todo-check.mjs --strict",
     "package": "electron-vite build && electron-builder --win portable --x64",
     "package:dir": "electron-vite build && electron-builder --win dir --x64"
@@ -41,7 +42,7 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "6.4.0",
-    "electron": "44.9.0",
+    "electron": "44.13.3",
     "electron-builder": "26.18.0",
     "electron-vite": "6.0.0",
     "typescript": "5.9.3",

@@ -343,7 +343,11 @@ describe('ConfigStore (config.json compatibility)', () => {
     const dir = tempDir()
     const corrupt = path.join(dir, 'corrupt.json')
     writeFile(corrupt, '{not json')
-    expect(new ConfigStore(corrupt).config.install_id.length).toBeGreaterThan(0)
+    const corruptStore = new ConfigStore(corrupt)
+    expect(corruptStore.config.install_id.length).toBeGreaterThan(0)
+    expect(corruptStore.loadError).toContain('config.json')
+    expect(fs.existsSync(corrupt)).toBe(false)
+    expect(fs.readFileSync(`${corrupt}.bad`, 'utf8')).toBe('{not json')
 
     const weird = path.join(dir, 'weird.json')
     writeFile(weird, JSON.stringify({ install_id: 'id', memory_mb: 'lots', emission_enabled: null }))
@@ -351,6 +355,37 @@ describe('ConfigStore (config.json compatibility)', () => {
     expect(cfg.install_id).toBe('id')
     expect(cfg.memory_mb).toBe(3072)
     expect(cfg.emission_enabled).toBe(true)
+  })
+
+  it('backs up corrupt or non-object config.json and replaces stale backups', () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'config.json')
+    writeFile(`${file}.bad`, 'stale-backup')
+    writeFile(file, '[1, 2, 3]')
+    const store = new ConfigStore(file)
+    expect(store.loadError).toContain('config.json.bad')
+    expect(store.config.theme).toBe('dark')
+    expect(fs.existsSync(file)).toBe(false)
+    expect(fs.readFileSync(`${file}.bad`, 'utf8')).toBe('[1, 2, 3]')
+
+    const valid = path.join(dir, 'valid.json')
+    writeFile(valid, JSON.stringify(makeConfigWithDefaults()))
+    const validStore = new ConfigStore(valid)
+    expect(validStore.loadError).toBe('')
+    expect(fs.existsSync(valid)).toBe(true)
+  })
+
+  it('resets an unsafe or malformed endpoint from config.json to the default', () => {
+    const dir = tempDir()
+    const check = (name: string, endpoint: string) => {
+      const file = path.join(dir, `${name}.json`)
+      writeFile(file, JSON.stringify(makeConfigWithDefaults({ endpoint })))
+      return new ConfigStore(file).config.endpoint
+    }
+    expect(check('http', 'http://launcher.stalcraft.net')).toBe('https://launcher.stalcraft.net')
+    expect(check('evil', 'https://evil.example')).toBe('https://launcher.stalcraft.net')
+    expect(check('path', 'https://launcher.stalcraft.net/api')).toBe('https://launcher.stalcraft.net')
+    expect(check('ok', 'https://launcher.stalcraftx.ru/')).toBe('https://launcher.stalcraftx.ru')
   })
 
   it('saves atomically via update()', () => {

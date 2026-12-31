@@ -70,6 +70,7 @@ import {
   friendlyError
 } from './errors'
 import { isUuidLike } from '../shared/profile'
+import { normalizeEndpoint } from '../shared/endpoints'
 import {
   GameInstall,
   bootstrapSha1,
@@ -173,6 +174,8 @@ export interface ControllerDialogs {
 export interface ControllerOptions {
   /** Where (and whether) the portable ExboSwitch.exe can be replaced in place. */
   updateTarget?: InstallTarget
+  /** Packaged production build: disallow insecure dev overrides. */
+  packaged?: boolean
 }
 
 const defaultDialogs: ControllerDialogs = {
@@ -263,6 +266,7 @@ function statusBg(color: string): string {
 export class AppController {
   private readonly dialogs: ControllerDialogs
   private readonly updateTarget: InstallTarget
+  private readonly packaged: boolean
   private onChange: ((snapshot: AppSnapshot) => void) | null = null
   private updater: AutoUpdater | null = null
 
@@ -347,6 +351,7 @@ export class AppController {
   constructor(dialogs: ControllerDialogs = defaultDialogs, options: ControllerOptions = {}) {
     this.dialogs = dialogs
     this.updateTarget = options.updateTarget ?? { supported: false, targetExe: '' }
+    this.packaged = Boolean(options.packaged)
   }
 
   setOnChange(callback: ((snapshot: AppSnapshot) => void) | null): void {
@@ -363,7 +368,7 @@ export class AppController {
     if (this.tokenStore.loadError) this.log(this.tokenStore.loadError, 'warn')
     this.migrateLegacyToken()
     this.rewardsStore = new RewardsStore()
-    this.rewardsClient = new RewardsClient({ store: this.rewardsStore })
+    this.rewardsClient = new RewardsClient({ store: this.rewardsStore, packaged: this.packaged })
     this.backgroundStore = new BackgroundStore()
     const reconciled = this.backgroundStore.reconcile(this.cfg.custom_backgrounds)
     const configPatch: Partial<Config> = {}
@@ -394,6 +399,9 @@ export class AppController {
     }
 
     this.log(`${APP_DISPLAY_NAME} ${APP_VERSION} готов к работе.`, 'info')
+    if (this.cfgStore.loadError) {
+      this.log(this.cfgStore.loadError, 'warn')
+    }
     if (this.rewardsStore.loadError) {
       this.log(this.rewardsStore.loadError, 'warn')
     }
@@ -500,7 +508,7 @@ export class AppController {
 
   private redactSecrets(text: string): string {
     let out = text.replace(
-      /([?&](?:token|session|password|access_token)=)[^&\s]+/gi,
+      /([?&](?:token|access_token|session|password|passhash|pass|secret|code)=)[^&\s]+/gi,
       '$1<redacted>'
     )
     const secrets: string[] = []
@@ -2817,8 +2825,14 @@ export class AppController {
   async saveSettings(input: SettingsInput): Promise<void> {
     const gameRoot = String(input.game_root || '').trim()
     const launcherRoot = String(input.launcher_root || '').trim()
-    const endpoint = String(input.endpoint || '').trim()
+    const endpoint = normalizeEndpoint(input.endpoint)
     const memory = Math.round(Number(input.memory_mb || 0) / 256) * 256
+
+    if (!endpoint) {
+      throw new Error(
+        'Недопустимый сервер авторизации EXBO. Разрешены только https://launcher.stalcraft.net и https://launcher.stalcraftx.ru.'
+      )
+    }
 
     if (gameRoot) {
       const candidate = new GameInstall(gameRoot)
