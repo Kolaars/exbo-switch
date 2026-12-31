@@ -13,16 +13,20 @@ import type {
   CalendarDayView,
   CalendarMilestoneView,
   CalendarPhase,
-  RewardsCalendar
+  RewardsCalendar,
+  RewardsSteamView
 } from '../shared/types'
 import { RewardsStore } from './rewards-store'
 
 export const DEFAULT_REWARDS_URL = 'https://rewards.kolaars.ru'
 export const REWARDS_TIMEOUT_MS = 10_000
+export const STEAM_OPENID_LOGIN_URL = 'https://steamcommunity.com/openid/login'
 
 const KNOWN_REWARD_IDS = new Set(REWARD_CATALOG.map((reward) => reward.id))
 const PHASES = new Set<CalendarPhase>(['before', 'active', 'ended'])
 const DAY_STATUSES = new Set<CalendarDayStatus>(['locked', 'available', 'claimed'])
+const STEAM_ID_PATTERN = /^\d{17}$/
+const CODE_PATTERN = /^[a-f0-9]{64}$/
 
 export class RewardsError extends Error {
   readonly code: string
@@ -183,6 +187,24 @@ export function normalizeCalendar(payload: unknown): RewardsCalendar {
     unlocked.push(id)
   }
 
+  let steam: RewardsSteamView = { linked: false, steam_id: null }
+  if (payload.steam !== undefined) {
+    if (!isRecord(payload.steam) || typeof payload.steam.linked !== 'boolean') {
+      throw invalidCalendar()
+    }
+    if (payload.steam.linked) {
+      if (
+        typeof payload.steam.steam_id !== 'string' ||
+        !STEAM_ID_PATTERN.test(payload.steam.steam_id)
+      ) {
+        throw invalidCalendar()
+      }
+      steam = { linked: true, steam_id: payload.steam.steam_id }
+    } else if (payload.steam.steam_id !== null && payload.steam.steam_id !== undefined) {
+      throw invalidCalendar()
+    }
+  }
+
   return {
     event_year: EVENT_YEAR,
     phase,
@@ -195,8 +217,32 @@ export function normalizeCalendar(payload: unknown): RewardsCalendar {
     progress: { claimed, total: EVENT_DAYS },
     days,
     milestones,
+    steam,
     unlocked
   }
+}
+
+export function isSafeSteamAuthUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !raw || raw.length > 4096) return false
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return false
+  }
+  if (
+    url.origin !== 'https://steamcommunity.com' ||
+    url.pathname !== '/openid/login' ||
+    url.username ||
+    url.password ||
+    url.hash
+  ) {
+    return false
+  }
+  if (url.searchParams.get('openid.mode') !== 'checkid_setup') return false
+  const returnTo = url.searchParams.get('openid.return_to') || ''
+  const realm = url.searchParams.get('openid.realm') || ''
+  return /^https:\/\//i.test(returnTo) && /^https:\/\//i.test(realm)
 }
 
 export interface RewardsClientOptions {
@@ -211,6 +257,16 @@ export interface RewardsClientOptions {
 export interface ClaimResult {
   calendar: RewardsCalendar
   alreadyClaimed: boolean
+}
+
+export interface SteamLinkStart {
+  authUrl: string
+  expiresAt: string
+}
+
+export interface SteamLinkResult {
+  calendar: RewardsCalendar
+  merged: boolean
 }
 
 export class RewardsClient {
@@ -263,6 +319,47 @@ export class RewardsClient {
     const calendar = normalizeCalendar(payload.calendar)
     this.applyCalendar(calendar)
     return { calendar, alreadyClaimed: payload.already_claimed === true }
+  }
+
+  async startSteamLink(callbackUrl: string): Promise<SteamLinkStart> {
+    const payload = await this.authorizedRequest('/v1/steam/start', {
+      method: 'POST',
+      body: { callback_url: callbackUrl }
+    })
+    if (!isRecord(payload)) throw this.invalidSteamResponse()
+    if (!isSafeSteamAuthUrl(payload.auth_url)) throw this.invalidSteamResponse()
+    const expiresAt = typeof payload.expires_at === 'string' ? payload.expires_at.trim() : ''
+    if (!expiresAt || !Number.isFinite(Date.parse(expiresAt))) {
+      throw this.invalidSteamResponse()
+    }
+    return { authUrl: String(payload.auth_url), expiresAt }
+  }
+
+  async exchangeSteamLink(code: string): Promise<SteamLinkResult> {
+    const normalized = typeof code === 'string' ? code.trim().toLowerCase() : ''
+    if (!CODE_PATTERN.test(normalized)) {
+      throw new RewardsError('Некорректный код привязки Steam. Начните привязку заново.', {
+        code: 'INVALID_CODE'
+      })
+    }
+    const payload = await this.authorizedRequest('/v1/steam/exchange', {
+      method: 'POST',
+      body: { code: normalized }
+    })
+    if (!isRecord(payload) || !isRecord(payload.calendar)) throw this.invalidSteamResponse()
+    const token = typeof payload.token === 'string' ? payload.token.trim().toLowerCase() : ''
+    if (!CODE_PATTERN.test(token)) throw this.invalidSteamResponse()
+    const calendar = normalizeCalendar(payload.calendar)
+    if (!calendar.steam.linked) throw this.invalidSteamResponse()
+    this.store.setToken(token)
+    this.applyCalendar(calendar)
+    return { calendar, merged: payload.merged === true }
+  }
+
+  private invalidSteamResponse(): RewardsError {
+    return new RewardsError('Сервер наград вернул некорректные данные привязки Steam. Попробуйте позже.', {
+      code: 'INVALID_RESPONSE'
+    })
   }
 
   private applyCalendar(calendar: RewardsCalendar): void {

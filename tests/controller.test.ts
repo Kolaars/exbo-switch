@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import http from 'node:http'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PALETTE as P } from '../src/shared/palette'
@@ -348,7 +349,10 @@ function seedProfiles(profiles: ReturnType<typeof makeProfile>[]): void {
 
 function startController(
   dialogOverrides: Partial<typeof dialogs> = {},
-  options: { updateTarget?: { supported: boolean; targetExe: string } } = {}
+  options: {
+    updateTarget?: { supported: boolean; targetExe: string }
+    openExternal?: (url: string) => Promise<void>
+  } = {}
 ): AppController {
   dialogs = {
     confirm: vi.fn(async () => true),
@@ -2912,7 +2916,11 @@ describe('AppController STALZONE profile', () => {
 // ---------------------------------------------------------------------------
 // Rewards calendar
 // ---------------------------------------------------------------------------
-function rewardsCalendarPayload(nowMs: number, claimed: number[] = []): any {
+function rewardsCalendarPayload(
+  nowMs: number,
+  claimed: number[] = [],
+  steam: { linked: boolean; steam_id: string | null } = { linked: false, steam_id: null }
+): any {
   const pad = (value: number): string => String(value).padStart(2, '0')
   const msk = new Date(nowMs + 3 * 60 * 60 * 1000)
   const start = Date.UTC(2027, 0, 1) - 3 * 60 * 60 * 1000
@@ -2951,6 +2959,7 @@ function rewardsCalendarPayload(nowMs: number, claimed: number[] = []): any {
       achieved_at:
         claimed.length >= (reward.milestone as number) ? new Date(nowMs).toISOString() : null
     })),
+    steam,
     unlocked: [
       ...DAY_REWARDS.filter((reward) => claimedSet.has(reward.day as number)).map((r) => r.id),
       ...MILESTONE_REWARDS.filter((r) => claimed.length >= (r.milestone as number)).map((r) => r.id)
@@ -2962,6 +2971,22 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   return new Response(JSON.stringify(body), {
     status,
     headers: { 'content-type': 'application/json', ...headers }
+  })
+}
+
+function httpGetText(
+  url: string
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => {
+        body += chunk
+      })
+      res.on('end', () => resolve({ status: res.statusCode || 0, body }))
+    })
+    req.on('error', reject)
   })
 }
 
@@ -3014,6 +3039,7 @@ describe('AppController rewards calendar', () => {
       syncing: false,
       claimingDay: null,
       applyingId: '',
+      linkingSteam: false,
       error: '',
       availableDay: null
     })
@@ -3137,6 +3163,165 @@ describe('AppController rewards calendar', () => {
     })
     const savedRewards = new RewardsStore().getSelection()
     expect(savedRewards).toEqual({ frame: 'frame-snowflake', title: 'title-polar-explorer' })
+  })
+
+  it('links Steam through loopback, rotates token and transfers progress state', async () => {
+    writeConfig()
+    const steamId = '76561190000000001'
+    const code = 'c'.repeat(64)
+    let currentToken = 'a'.repeat(64)
+    let linked = false
+    let callbackUrl = ''
+    let linkState = ''
+    let dirty = true
+
+    fetchMock.mockImplementation(async (input: any, init?: any) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/v1/register') {
+        return jsonResponse({ user_id: 'u', token: currentToken, created: !dirty })
+      }
+      if (url.pathname === '/v1/calendar') {
+        return jsonResponse(
+          rewardsCalendarPayload(
+            Date.now(),
+            claimedDays,
+            linked ? { linked: true, steam_id: steamId } : { linked: false, steam_id: null }
+          )
+        )
+      }
+      if (url.pathname === '/v1/steam/start') {
+        const body = JSON.parse(String(init?.body))
+        callbackUrl = String(body.callback_url)
+        linkState = 'd'.repeat(64)
+        const params = new URLSearchParams({
+          'openid.ns': 'http://specs.openid.net/auth/2.0',
+          'openid.mode': 'checkid_setup',
+          'openid.return_to': `https://rewards.kolaars.ru/v1/steam/callback?state=${linkState}`,
+          'openid.realm': 'https://rewards.kolaars.ru',
+          'openid.identity': 'http://specs.openid.net/auth/2.0/identifier_select',
+          'openid.claimed_id': 'http://specs.openid.net/auth/2.0/identifier_select'
+        })
+        return jsonResponse({
+          auth_url: `https://steamcommunity.com/openid/login?${params.toString()}`,
+          expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString()
+        })
+      }
+      if (url.pathname === '/v1/steam/exchange') {
+        const body = JSON.parse(String(init?.body))
+        if (body.code !== code) {
+          return jsonResponse(
+            { error: { code: 'INVALID_CODE', message: 'Код привязки недействителен.' } },
+            400
+          )
+        }
+        linked = true
+        currentToken = 'e'.repeat(64)
+        return jsonResponse({
+          user_id: 'u',
+          steam_id: steamId,
+          merged: true,
+          token: currentToken,
+          expires_at: new Date(Date.now() + 180 * 86400000).toISOString(),
+          calendar: rewardsCalendarPayload(Date.now(), claimedDays, {
+            linked: true,
+            steam_id: steamId
+          })
+        })
+      }
+      return jsonResponse({ error: { code: 'NOT_FOUND', message: 'not found' } }, 404)
+    })
+
+    const opened: string[] = []
+    let callbackStatus = 0
+    const openExternal = vi.fn(async (url: string) => {
+      opened.push(url)
+      expect(callbackUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/steam\/callback$/)
+      const response = await httpGetText(`${callbackUrl}?code=${code}&state=${linkState}`)
+      callbackStatus = response.status
+    })
+    const ctrl = startController({}, { openExternal })
+    await ctrl.rewardsSync()
+    const synced = ctrl.getSnapshot().rewards
+    expect(synced.calendar?.steam).toEqual({ linked: false, steam_id: null })
+    expect(synced.linkingSteam).toBe(false)
+    dirty = false
+
+    const pending = ctrl.rewardsLinkSteam()
+    expect(ctrl.getSnapshot().rewards.linkingSteam).toBe(true)
+    const linkedState = await pending
+    expect(callbackStatus).toBe(200)
+    expect(openExternal).toHaveBeenCalledTimes(1)
+    expect(opened[0]).toMatch(/^https:\/\/steamcommunity\.com\/openid\/login\?/)
+    expect(opened[0]).toContain('openid.mode=checkid_setup')
+    expect(linkedState.linkingSteam).toBe(false)
+    expect(linkedState.calendar?.steam).toEqual({ linked: true, steam_id: steamId })
+    expect(new RewardsStore().getToken()).toBe('e'.repeat(64))
+    expect(
+      ctrl.getSnapshot().logs.some((entry) => entry.message.includes('Steam привязан'))
+    ).toBe(true)
+    const allLogs = ctrl.getSnapshot().logs.map((entry) => entry.message).join('\n')
+    expect(allLogs).not.toContain(code)
+    expect(allLogs).not.toContain('e'.repeat(64))
+    expect(allLogs).not.toContain('a'.repeat(64))
+  })
+
+  it('reports Steam link cancellation and unsafe auth URLs', async () => {
+    writeConfig()
+    let callbackUrl = ''
+    fetchMock.mockImplementation(async (input: any, init?: any) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/v1/register') {
+        return jsonResponse({ user_id: 'u', token: 'a'.repeat(64), created: true })
+      }
+      if (url.pathname === '/v1/calendar') {
+        return jsonResponse(rewardsCalendarPayload(Date.now(), []))
+      }
+      if (url.pathname === '/v1/steam/start') {
+        callbackUrl = String(JSON.parse(String(init?.body)).callback_url)
+        const params = new URLSearchParams({
+          'openid.mode': 'checkid_setup',
+          'openid.return_to': 'https://rewards.kolaars.ru/v1/steam/callback?state=abc',
+          'openid.realm': 'https://rewards.kolaars.ru'
+        })
+        return jsonResponse({
+          auth_url: `https://steamcommunity.com/openid/login?${params.toString()}`,
+          expires_at: new Date(Date.now() + 600000).toISOString()
+        })
+      }
+      return jsonResponse({ error: { code: 'NOT_FOUND', message: 'not found' } }, 404)
+    })
+
+    const openExternal = vi.fn(async () => {
+      const response = await httpGetText(`${callbackUrl}?error=cancelled`)
+      expect(response.status).toBe(200)
+      expect(response.body).toContain('Вход в Steam отменён')
+    })
+    const ctrl = startController({}, { openExternal })
+    await ctrl.rewardsSync()
+    await expect(ctrl.rewardsLinkSteam()).rejects.toThrow('Вход в Steam отменён')
+    expect(ctrl.getSnapshot().rewards.linkingSteam).toBe(false)
+    expect(
+      ctrl.getSnapshot().logs.some(
+        (entry) =>
+          entry.level === 'warn' && entry.message.includes('Не удалось привязать Steam')
+      )
+    ).toBe(true)
+
+    fetchMock.mockImplementation(async (input: any) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/v1/steam/start') {
+        return jsonResponse({
+          auth_url: 'https://evil.example/openid/login?openid.mode=checkid_setup',
+          expires_at: new Date(Date.now() + 600000).toISOString()
+        })
+      }
+      return jsonResponse({ error: { code: 'NOT_FOUND', message: 'not found' } }, 404)
+    })
+    const unsafeOpen = vi.fn(async () => undefined)
+    const ctrl2 = startController({}, { openExternal: unsafeOpen })
+    await expect(ctrl2.rewardsLinkSteam()).rejects.toThrow(/некорректн/)
+    expect(unsafeOpen).not.toHaveBeenCalled()
+    expect(ctrl2.getSnapshot().rewards.linkingSteam).toBe(false)
   })
 })
 

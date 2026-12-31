@@ -175,6 +175,7 @@ function registerIpc(): void {
   handle('rewards:sync', () => ctrl().rewardsSync())
   handle('rewards:claim', (day: number) => ctrl().rewardsClaim(day))
   handle('rewards:apply', (rewardId: string) => ctrl().rewardsApply(rewardId))
+  handle('rewards:linkSteam', () => ctrl().rewardsLinkSteam())
 }
 
 function createDialogs(): ControllerDialogs {
@@ -291,7 +292,13 @@ if (!gotLock) {
     createWindow()
     controller = new AppController(createDialogs(), {
       updateTarget: resolveInstallTarget(process.env, app.isPackaged),
-      packaged: app.isPackaged
+      packaged: app.isPackaged,
+      openExternal: async (url: string) => {
+        if (!/^https:\/\/steamcommunity\.com\/openid\/login\?/i.test(url)) {
+          throw new Error('Недопустимая ссылка Steam.')
+        }
+        await shell.openExternal(url)
+      }
     })
     controller.setOnChange((snapshot) => {
       if (mainWindow && !mainWindow.isDestroyed()) {

@@ -573,7 +573,7 @@ const HELP_SHORTCUTS: Array<{ label: string; keys: string[] }> = [
 const HELP_NOTES: string[] = [
   'Пароли и сессии EXBO хранятся зашифрованными через Windows DPAPI и не покидают этот компьютер.',
   'Свой фон обрабатывается локально (до 2560×1440, без EXIF/GPS) и никуда не загружается.',
-  'Календарь наград запрашивает только анонимный идентификатор устройства на rewards.kolaars.ru — без почты и EXBO-сессии.'
+  'Календарь наград отправляет на rewards.kolaars.ru анонимный идентификатор устройства — без почты и EXBO-сессии; SteamID64 передаётся только при нажатии «Привязать Steam».'
 ]
 
 export function HelpModal({ onClose }: { onClose: () => void }): React.JSX.Element {

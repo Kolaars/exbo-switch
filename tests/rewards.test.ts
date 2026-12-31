@@ -14,6 +14,7 @@ import {
   DEFAULT_REWARDS_URL,
   RewardsClient,
   RewardsError,
+  isSafeSteamAuthUrl,
   normalizeCalendar,
   rewardsBaseUrl
 } from '../src/main/rewards'
@@ -53,7 +54,11 @@ function pad2(value: number): string {
   return String(value).padStart(2, '0')
 }
 
-function calendarPayload(nowMs: number, claimed: Set<number>): RewardsCalendar {
+function calendarPayload(
+  nowMs: number,
+  claimed: Set<number>,
+  steam: RewardsCalendar['steam'] = { linked: false, steam_id: null }
+): RewardsCalendar {
   const start = dayStart(1)
   const end = Date.UTC(EVENT_YEAR, 1, 1) - 3 * 60 * 60 * 1000
   const phase: RewardsCalendar['phase'] =
@@ -101,6 +106,7 @@ function calendarPayload(nowMs: number, claimed: Set<number>): RewardsCalendar {
     progress: { claimed: claimedCount, total: EVENT_DAYS },
     days,
     milestones,
+    steam,
     unlocked: [
       ...DAY_REWARDS.filter((reward) => claimed.has(reward.day as number)).map((r) => r.id),
       ...MILESTONE_REWARDS.filter((r) => claimedCount >= (r.milestone as number)).map((r) => r.id)
@@ -127,6 +133,11 @@ function createFakeServer(now: () => number) {
   const claimed = new Set<number>()
   let currentToken = ''
   let registrations = 0
+  let steamLinkedId: string | null = null
+  let steamLinkTarget = '76561190000000001'
+  let steamMerge = false
+  let pendingCode = ''
+  let pendingCallbackUrl = ''
   const requests: RecordedRequest[] = []
   let intercept:
     | ((req: RecordedRequest) => Response | null | Promise<Response | null>)
@@ -175,8 +186,52 @@ function createFakeServer(now: () => number) {
         401
       )
     }
+    if (url.pathname === '/v1/steam/start' && method === 'POST') {
+      pendingCallbackUrl = String(body?.callback_url || '')
+      pendingCode = crypto.randomBytes(32).toString('hex')
+      const params = new URLSearchParams({
+        'openid.ns': 'http://specs.openid.net/auth/2.0',
+        'openid.mode': 'checkid_setup',
+        'openid.return_to':
+          'https://rewards.kolaars.ru/v1/steam/callback?state=' + 'b'.repeat(64),
+        'openid.realm': 'https://rewards.kolaars.ru',
+        'openid.identity': 'http://specs.openid.net/auth/2.0/identifier_select',
+        'openid.claimed_id': 'http://specs.openid.net/auth/2.0/identifier_select'
+      })
+      return json({
+        auth_url: `https://steamcommunity.com/openid/login?${params.toString()}`,
+        expires_at: new Date(now() + 10 * 60 * 1000).toISOString()
+      })
+    }
+    if (url.pathname === '/v1/steam/exchange' && method === 'POST') {
+      if (body?.code !== pendingCode) {
+        return json({ error: { code: 'INVALID_CODE', message: 'Код привязки недействителен.' } }, 400)
+      }
+      pendingCode = ''
+      steamLinkedId = steamLinkTarget
+      currentToken = crypto.randomBytes(32).toString('hex')
+      return json({
+        user_id: 'user-demo',
+        steam_id: steamLinkedId,
+        merged: steamMerge,
+        token: currentToken,
+        expires_at: new Date(now() + 180 * 86400000).toISOString(),
+        calendar: calendarPayload(now(), claimed, {
+          linked: true,
+          steam_id: steamLinkedId
+        })
+      })
+    }
     if (url.pathname === '/v1/calendar' && method === 'GET') {
-      return json(calendarPayload(now(), claimed))
+      return json(
+        calendarPayload(
+          now(),
+          claimed,
+          steamLinkedId
+            ? { linked: true, steam_id: steamLinkedId }
+            : { linked: false, steam_id: null }
+        )
+      )
     }
     if (url.pathname === '/v1/claim' && method === 'POST') {
       const day = Number(body?.day)
@@ -221,7 +276,9 @@ function createFakeServer(now: () => number) {
         day,
         reward_id: DAY_REWARDS[day - 1].id,
         claimed_at: new Date(nowMs).toISOString(),
-        calendar: calendarPayload(nowMs, claimed)
+        calendar: calendarPayload(nowMs, claimed, steamLinkedId
+          ? { linked: true, steam_id: steamLinkedId }
+          : { linked: false, steam_id: null })
       })
     }
     return json({ error: { code: 'NOT_FOUND', message: 'not found' } }, 404)
@@ -236,6 +293,16 @@ function createFakeServer(now: () => number) {
     },
     get token(): string {
       return currentToken
+    },
+    get pendingCode(): string {
+      return pendingCode
+    },
+    get callbackUrl(): string {
+      return pendingCallbackUrl
+    },
+    setSteamLink(target: string, merged = false): void {
+      steamLinkTarget = target
+      steamMerge = merged
     },
     setToken(token: string): void {
       currentToken = token
@@ -345,7 +412,14 @@ describe('rewards client helpers', () => {
     expect(calendar.days[10].status).toBe('locked')
     expect(calendar.milestones.map((item) => item.threshold)).toEqual([7, 14, 21, 31])
     expect(calendar.milestones.every((item) => item.achieved === false)).toBe(true)
+    expect(calendar.steam).toEqual({ linked: false, steam_id: null })
     expect(calendar.unlocked).toEqual(['new-year-night', 'frame-snowflake'])
+
+    const linked = normalizeCalendar({
+      ...payload,
+      steam: { linked: true, steam_id: '76561190000000001' }
+    })
+    expect(linked.steam).toEqual({ linked: true, steam_id: '76561190000000001' })
 
     const withUnknown = { ...payload, unlocked: ['new-year-night', 'unknown', 'new-year-night', 5] }
     expect(normalizeCalendar(withUnknown).unlocked).toEqual(['new-year-night'])
@@ -384,7 +458,11 @@ describe('rewards client helpers', () => {
           )
         }
       ],
-      ['missing unlocked', { ...payload, unlocked: null }]
+      ['missing unlocked', { ...payload, unlocked: null }],
+      ['steam not object', { ...payload, steam: 'linked' }],
+      ['steam missing id', { ...payload, steam: { linked: true, steam_id: null } }],
+      ['steam bad id', { ...payload, steam: { linked: true, steam_id: '123' } }],
+      ['steam id without link', { ...payload, steam: { linked: false, steam_id: '76561190000000001' } }]
     ]
     for (const [label, value] of cases) {
       expect(() => normalizeCalendar(value), label).toThrow(RewardsError)
@@ -591,5 +669,138 @@ describe('RewardsClient state machine', () => {
       offline: true
     })
     await expect(timeoutClient.sync()).rejects.toThrow(/не ответил вовремя/)
+  })
+})
+
+describe('RewardsClient Steam link', () => {
+  it('starts Steam link with loopback callback, exchanges one-time code and rotates token', async () => {
+    const now = mskMs(2027, 1, 10, 12, 0, 0)
+    const server = createFakeServer(() => now)
+    const { store, client, file } = createClient(server, { now: () => now })
+    await client.sync()
+    await client.claim(1)
+    const oldToken = store.getToken()
+
+    const start = await client.startSteamLink('http://127.0.0.1:43123/steam/callback')
+    expect(start.authUrl).toMatch(/^https:\/\/steamcommunity\.com\/openid\/login\?/)
+    expect(start.expiresAt).toBe(new Date(now + 10 * 60 * 1000).toISOString())
+    expect(server.callbackUrl).toBe('http://127.0.0.1:43123/steam/callback')
+    expect(server.requests.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/v1/steam/start',
+      redirect: 'error',
+      body: { callback_url: 'http://127.0.0.1:43123/steam/callback' }
+    })
+
+    const code = server.pendingCode
+    expect(code).toMatch(/^[a-f0-9]{64}$/)
+    const result = await client.exchangeSteamLink(code)
+    expect(result.merged).toBe(false)
+    expect(result.calendar.steam).toEqual({ linked: true, steam_id: '76561190000000001' })
+    expect(result.calendar.progress.claimed).toBe(1)
+    expect(store.getToken()).toBe(server.token)
+    expect(store.getToken()).not.toBe(oldToken)
+    expect(client.cachedCalendar()?.steam.linked).toBe(true)
+    expect(server.requests.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/v1/steam/exchange',
+      redirect: 'error',
+      body: { code }
+    })
+    const rawFile = fs.readFileSync(file, 'utf8')
+    expect(rawFile).not.toContain(server.token)
+    expect(rawFile).not.toContain(code)
+
+    const requestsBefore = server.requests.length
+    await expect(client.exchangeSteamLink('not-a-code')).rejects.toMatchObject({
+      code: 'INVALID_CODE'
+    })
+    expect(server.requests.length).toBe(requestsBefore)
+    await expect(client.exchangeSteamLink(code)).rejects.toMatchObject({
+      code: 'INVALID_CODE',
+      status: 400
+    })
+    await expect(client.exchangeSteamLink(code)).rejects.toThrow('Код привязки недействителен')
+
+    const synced = await client.sync()
+    expect(synced.steam).toEqual({ linked: true, steam_id: '76561190000000001' })
+  })
+
+  it('rejects unsafe Steam auth URLs and invalid link responses', async () => {
+    const goodAuth =
+      'https://steamcommunity.com/openid/login?' +
+      new URLSearchParams({
+        'openid.mode': 'checkid_setup',
+        'openid.return_to': 'https://rewards.kolaars.ru/v1/steam/callback?state=abc',
+        'openid.realm': 'https://rewards.kolaars.ru'
+      }).toString()
+    expect(isSafeSteamAuthUrl(goodAuth)).toBe(true)
+    for (const bad of [
+      '',
+      'http://steamcommunity.com/openid/login?openid.mode=checkid_setup&openid.return_to=https%3A%2F%2Frewards.kolaars.ru&openid.realm=https%3A%2F%2Frewards.kolaars.ru',
+      'https://evil.example/openid/login?openid.mode=checkid_setup&openid.return_to=https%3A%2F%2Frewards.kolaars.ru&openid.realm=https%3A%2F%2Frewards.kolaars.ru',
+      'https://steamcommunity.com/openid/other?openid.mode=checkid_setup&openid.return_to=https%3A%2F%2Frewards.kolaars.ru&openid.realm=https%3A%2F%2Frewards.kolaars.ru',
+      'https://user:pass@steamcommunity.com/openid/login?openid.mode=checkid_setup&openid.return_to=https%3A%2F%2Frewards.kolaars.ru&openid.realm=https%3A%2F%2Frewards.kolaars.ru',
+      'https://steamcommunity.com/openid/login?openid.mode=id_res&openid.return_to=https%3A%2F%2Frewards.kolaars.ru&openid.realm=https%3A%2F%2Frewards.kolaars.ru',
+      'https://steamcommunity.com/openid/login?openid.mode=checkid_setup&openid.return_to=http%3A%2F%2Frewards.kolaars.ru&openid.realm=https%3A%2F%2Frewards.kolaars.ru',
+      `${goodAuth}#frag`
+    ]) {
+      expect(isSafeSteamAuthUrl(bad), bad).toBe(false)
+    }
+
+    const now = mskMs(2027, 1, 10, 12, 0, 0)
+    const server = createFakeServer(() => now)
+    const { client } = createClient(server, { now: () => now })
+    await client.sync()
+
+    const expiresAt = new Date(now + 10 * 60 * 1000).toISOString()
+    const badStarts: unknown[] = [
+      { auth_url: 'https://evil.example/openid/login', expires_at: expiresAt },
+      { auth_url: goodAuth, expires_at: 'soon' },
+      { auth_url: goodAuth }
+    ]
+    for (const payload of badStarts) {
+      server.setIntercept((req) =>
+        req.path === '/v1/steam/start' ? json(payload) : null
+      )
+      await expect(client.startSteamLink('http://127.0.0.1:43123/steam/callback')).rejects.toMatchObject({
+        code: 'INVALID_RESPONSE'
+      })
+    }
+
+    const calendar = calendarPayload(now, new Set([1]))
+    const badExchanges: unknown[] = [
+      { token: 'bad', calendar },
+      {
+        token: 'a'.repeat(64),
+        calendar: calendarPayload(now, new Set([1]), { linked: false, steam_id: null })
+      }
+    ]
+    for (const payload of badExchanges) {
+      server.setIntercept((req) =>
+        req.path === '/v1/steam/exchange' ? json(payload) : null
+      )
+      await expect(client.exchangeSteamLink('b'.repeat(64))).rejects.toMatchObject({
+        code: 'INVALID_RESPONSE'
+      })
+    }
+
+    server.setIntercept((req) =>
+      req.path === '/v1/steam/exchange'
+        ? json(
+            {
+              error: {
+                code: 'ALREADY_LINKED',
+                message: 'Этот профиль уже привязан к другому Steam-аккаунту.'
+              }
+            },
+            409
+          )
+        : null
+    )
+    await expect(client.exchangeSteamLink('b'.repeat(64))).rejects.toMatchObject({
+      code: 'ALREADY_LINKED',
+      status: 409
+    })
   })
 })

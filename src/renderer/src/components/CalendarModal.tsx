@@ -209,6 +209,22 @@ export function CalendarModal({
     }
   }
 
+  const linkSteam = async (): Promise<void> => {
+    setNotice(null)
+    setClaimSuccess(null)
+    try {
+      await window.exboswitch.rewardsLinkSteam()
+      if (mounted.current) {
+        setNotice({
+          text: 'Steam привязан. Прогресс календаря сохранён за Steam-аккаунтом.',
+          tone: 'ok'
+        })
+      }
+    } catch (exc) {
+      if (mounted.current) setNotice({ text: errorText(exc), tone: 'error' })
+    }
+  }
+
   const selected: CalendarDayView | null = useMemo(() => {
     if (!calendar || selectedDay === null) return null
     return calendar.days.find((day) => day.day === selectedDay) ?? null
@@ -224,8 +240,14 @@ export function CalendarModal({
   for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7))
 
   const reward = selected ? rewardById(selected.reward_id) : null
-  const busy = rewards.syncing || rewards.claimingDay !== null || Boolean(rewards.applyingId)
+  const busy =
+    rewards.syncing ||
+    rewards.claimingDay !== null ||
+    Boolean(rewards.applyingId) ||
+    rewards.linkingSteam
   const phase = calendar?.phase ?? null
+  const steamLinked = calendar?.steam?.linked === true
+  const steamId = calendar?.steam?.steam_id ?? null
 
   const isApplied = (rewardId: string, kind: RewardKind): boolean => {
     if (kind === 'theme') return config.theme === rewardId && config.background === 'theme'
@@ -301,6 +323,42 @@ export function CalendarModal({
           </span>
         ) : null}
       </div>
+
+      <div className="cal-steam">
+        <div className="cal-steam-info">
+          <Icon name="steam" size={14} />
+          {steamLinked ? (
+            <span>Steam привязан{steamId ? ` · ${steamId}` : ''}</span>
+          ) : (
+            <span>
+              Календарь привязан к этому устройству. Привяжите Steam, чтобы сохранить прогресс
+              за Steam-аккаунтом.
+            </span>
+          )}
+        </div>
+        {!steamLinked ? (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void linkSteam()}
+          >
+            {rewards.linkingSteam ? (
+              <Spinner size={12} />
+            ) : (
+              <Icon name="steam" size={13} />
+            )}
+            {rewards.linkingSteam ? 'Ожидаем Steam…' : 'Привязать Steam'}
+          </button>
+        ) : null}
+      </div>
+
+      {rewards.linkingSteam ? (
+        <div className="cal-note">
+          Откройте браузер и подтвердите вход в Steam — после этого окно вернётся в лаунчер
+          автоматически.
+        </div>
+      ) : null}
 
       {rewards.offline || rewards.error ? (
         <div className="cal-banner" role="status">

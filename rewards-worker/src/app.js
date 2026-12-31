@@ -6,11 +6,29 @@ const DAY_MS = 24 * 60 * 60 * 1000
 const MILESTONE_DAY_BASE = 100
 const MAX_BODY_BYTES = 4096
 const TOKEN_TTL_MS = 180 * DAY_MS
+const STEAM_OPENID_ENDPOINT = 'https://steamcommunity.com/openid/login'
+const STEAM_OPENID_NS = 'http://specs.openid.net/auth/2.0'
+const STEAM_OPENID_IDENTIFIER_SELECT = 'http://specs.openid.net/auth/2.0/identifier_select'
+const STEAM_ID_PATTERN = /^\d{17}$/
+const STEAM_STATE_TTL_MS = 10 * 60 * 1000
+const STEAM_CODE_TTL_MS = 2 * 60 * 1000
+const STEAM_OPENID_SIGNED_FIELDS = [
+  'mode',
+  'identity',
+  'return_to',
+  'response_nonce',
+  'assoc_handle',
+  'claimed_id',
+  'op_endpoint'
+]
 const RATE_LIMITS = {
   register: { limit: 10, windowSec: 600 },
   calendar: { limit: 180, windowSec: 60 },
   claim: { limit: 60, windowSec: 600 },
-  me: { limit: 120, windowSec: 60 }
+  me: { limit: 120, windowSec: 60 },
+  steamStart: { limit: 20, windowSec: 600 },
+  steamCallback: { limit: 60, windowSec: 60 },
+  steamExchange: { limit: 30, windowSec: 600 }
 }
 
 class HttpError extends Error {
@@ -190,8 +208,63 @@ async function grantMilestones(env, userId, nowIso) {
   }
 }
 
+async function findUserByDevice(env, deviceHash, nowIso) {
+  const mapped = await env.DB.prepare(
+    'SELECT u.id FROM user_devices d JOIN users u ON u.id = d.user_id WHERE d.device_hash = ?'
+  )
+    .bind(deviceHash)
+    .first()
+  if (mapped) return mapped
+  const legacy = await env.DB.prepare('SELECT id FROM users WHERE device_hash = ?')
+    .bind(deviceHash)
+    .first()
+  if (!legacy) return null
+  try {
+    await env.DB.prepare(
+      'INSERT OR IGNORE INTO user_devices (device_hash, user_id, created_at) VALUES (?, ?, ?)'
+    )
+      .bind(deviceHash, legacy.id, nowIso)
+      .run()
+  } catch {
+    // ignore mapping race
+  }
+  return legacy
+}
+
+async function mergeUserInto(env, fromUserId, toUserId, nowIso) {
+  await env.DB.prepare(
+    'INSERT OR IGNORE INTO claims (user_id, event_year, day, reward_id, claimed_at) ' +
+      'SELECT ?, event_year, day, reward_id, claimed_at FROM claims WHERE user_id = ?'
+  )
+    .bind(toUserId, fromUserId)
+    .run()
+  await env.DB.prepare('DELETE FROM claims WHERE user_id = ?').bind(fromUserId).run()
+  await env.DB.prepare('UPDATE user_devices SET user_id = ? WHERE user_id = ?')
+    .bind(toUserId, fromUserId)
+    .run()
+  await env.DB.prepare(
+    'UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL'
+  )
+    .bind(nowIso, fromUserId)
+    .run()
+  await env.DB.prepare('UPDATE users SET updated_at = ? WHERE id = ?')
+    .bind(nowIso, toUserId)
+    .run()
+  await env.DB.prepare('UPDATE users SET updated_at = ? WHERE id = ?')
+    .bind(nowIso, fromUserId)
+    .run()
+  await grantMilestones(env, toUserId, nowIso)
+}
+
 export async function buildCalendar(env, userId, nowMs) {
   const phase = eventPhase(nowMs)
+  const userRow = await env.DB.prepare('SELECT steam_id FROM users WHERE id = ?')
+    .bind(userId)
+    .first()
+  const steamId =
+    userRow && typeof userRow.steam_id === 'string' && STEAM_ID_PATTERN.test(userRow.steam_id)
+      ? userRow.steam_id
+      : null
   const result = await env.DB.prepare(
     'SELECT day, reward_id, claimed_at FROM claims WHERE user_id = ? AND event_year = ? ORDER BY day'
   )
@@ -243,6 +316,7 @@ export async function buildCalendar(env, userId, nowMs) {
     progress: { claimed: dayClaims.size, total: EVENT.days },
     days,
     milestones,
+    steam: { linked: Boolean(steamId), steam_id: steamId },
     unlocked
   }
 }
@@ -256,9 +330,7 @@ async function handleRegister(request, env, nowMs) {
   }
   const deviceHash = await sha256Hex(rawDevice.toLowerCase())
   const nowIso = new Date(nowMs).toISOString()
-  let user = await env.DB.prepare('SELECT id FROM users WHERE device_hash = ?')
-    .bind(deviceHash)
-    .first()
+  let user = await findUserByDevice(env, deviceHash, nowIso)
   let created = false
   if (!user) {
     const id = crypto.randomUUID()
@@ -268,12 +340,15 @@ async function handleRegister(request, env, nowMs) {
       )
         .bind(id, deviceHash, nowIso, nowIso)
         .run()
+      await env.DB.prepare(
+        'INSERT INTO user_devices (device_hash, user_id, created_at) VALUES (?, ?, ?)'
+      )
+        .bind(deviceHash, id, nowIso)
+        .run()
       user = { id }
       created = true
     } catch {
-      user = await env.DB.prepare('SELECT id FROM users WHERE device_hash = ?')
-        .bind(deviceHash)
-        .first()
+      user = await findUserByDevice(env, deviceHash, nowIso)
       if (!user) throw new Error('user insert failed')
     }
   } else {
@@ -377,11 +452,336 @@ async function handleMe(request, env, nowMs) {
     phase: calendar.phase,
     now: calendar.now,
     progress: calendar.progress,
+    steam: calendar.steam,
     unlocked: calendar.unlocked
   })
 }
 
-async function route(request, env, nowMs) {
+function validateLoopbackCallback(raw) {
+  const message = 'Укажите корректный loopback-адрес для возврата после Steam.'
+  if (typeof raw !== 'string') throw new HttpError(400, 'INVALID_REQUEST', message)
+  const value = raw.trim()
+  if (!value || value.length > 512) throw new HttpError(400, 'INVALID_REQUEST', message)
+  let url
+  try {
+    url = new URL(value)
+  } catch {
+    throw new HttpError(400, 'INVALID_REQUEST', message)
+  }
+  if (
+    url.protocol !== 'http:' ||
+    url.hostname !== '127.0.0.1' ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname !== '/steam/callback'
+  ) {
+    throw new HttpError(400, 'INVALID_REQUEST', message)
+  }
+  const port = Number(url.port)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new HttpError(400, 'INVALID_REQUEST', message)
+  }
+  return `http://127.0.0.1:${port}/steam/callback`
+}
+
+function redirectResponse(location) {
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: location,
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+      'x-content-type-options': 'nosniff'
+    }
+  })
+}
+
+function callbackRedirect(callbackUrl, params) {
+  const target = new URL(callbackUrl)
+  for (const [key, value] of Object.entries(params)) target.searchParams.set(key, value)
+  return redirectResponse(target.toString())
+}
+
+async function markLinkUsed(env, stateHash, nowIso) {
+  await env.DB.prepare(
+    'UPDATE steam_links SET used_at = ? WHERE state_hash = ? AND used_at IS NULL'
+  )
+    .bind(nowIso, stateHash)
+    .run()
+}
+
+async function verifySteamOpenId(requestUrl, state, deps) {
+  const params = requestUrl.searchParams
+  const origin = requestUrl.origin
+  const expectedReturnTo = `${origin}/v1/steam/callback?state=${state}`
+  const failed = { ok: false, reason: 'verification_failed' }
+  if (params.get('openid.ns') !== STEAM_OPENID_NS) return failed
+  if (params.get('openid.op_endpoint') !== STEAM_OPENID_ENDPOINT) return failed
+  if (params.get('openid.return_to') !== expectedReturnTo) return failed
+  if (params.get('openid.realm') !== origin) return failed
+  const claimedId = params.get('openid.claimed_id') || ''
+  const identity = params.get('openid.identity') || ''
+  const match = /^https:\/\/steamcommunity\.com\/openid\/id\/(\d{17})$/.exec(claimedId)
+  if (!match || identity !== claimedId || !STEAM_ID_PATTERN.test(match[1])) return failed
+  const signed = String(params.get('openid.signed') || '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean)
+  if (!STEAM_OPENID_SIGNED_FIELDS.every((field) => signed.includes(field))) return failed
+  if (!params.get('openid.sig') || !params.get('openid.response_nonce') || !params.get('openid.assoc_handle')) {
+    return failed
+  }
+  const body = new URLSearchParams()
+  for (const [key, value] of params.entries()) {
+    if (key.startsWith('openid.')) body.set(key, value)
+  }
+  body.set('openid.mode', 'check_authentication')
+  const fetchImpl =
+    deps && typeof deps.fetchImpl === 'function'
+      ? deps.fetchImpl
+      : (input, init) => fetch(input, init)
+  let response
+  try {
+    response = await fetchImpl(STEAM_OPENID_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        accept: 'text/plain'
+      },
+      body: body.toString(),
+      redirect: 'error'
+    })
+  } catch {
+    return { ok: false, reason: 'steam_unavailable' }
+  }
+  if (!response || !response.ok) return { ok: false, reason: 'steam_unavailable' }
+  let text = ''
+  try {
+    text = await response.text()
+  } catch {
+    return { ok: false, reason: 'steam_unavailable' }
+  }
+  if (!/^is_valid:true\s*$/m.test(text)) return failed
+  return { ok: true, steamId: match[1] }
+}
+
+async function handleSteamStart(request, env, nowMs) {
+  const auth = await authenticate(request, env, nowMs)
+  await enforceRateLimit(env, 'steamStart', auth.tokenHash, nowMs)
+  const body = await readJsonBody(request)
+  const callbackUrl = validateLoopbackCallback(body.callback_url)
+  const state = randomHex(32)
+  const stateHash = await sha256Hex(state)
+  const nowIso = new Date(nowMs).toISOString()
+  const expiresAt = new Date(nowMs + STEAM_STATE_TTL_MS).toISOString()
+  await env.DB.prepare('DELETE FROM steam_links WHERE expires_at < ?')
+    .bind(new Date(nowMs - DAY_MS).toISOString())
+    .run()
+  await env.DB.prepare(
+    'INSERT INTO steam_links (state_hash, user_id, callback_url, created_at, expires_at) VALUES (?, ?, ?, ?, ?)'
+  )
+    .bind(stateHash, auth.userId, callbackUrl, nowIso, expiresAt)
+    .run()
+  const base = new URL(request.url).origin
+  const params = new URLSearchParams({
+    'openid.ns': STEAM_OPENID_NS,
+    'openid.mode': 'checkid_setup',
+    'openid.return_to': `${base}/v1/steam/callback?state=${state}`,
+    'openid.realm': base,
+    'openid.identity': STEAM_OPENID_IDENTIFIER_SELECT,
+    'openid.claimed_id': STEAM_OPENID_IDENTIFIER_SELECT
+  })
+  return jsonResponse({
+    auth_url: `${STEAM_OPENID_ENDPOINT}?${params.toString()}`,
+    expires_at: expiresAt
+  })
+}
+
+async function handleSteamCallback(request, env, nowMs, deps) {
+  await enforceRateLimit(env, 'steamCallback', clientIp(request), nowMs)
+  const url = new URL(request.url)
+  const rawState = url.searchParams.get('state') || ''
+  if (!/^[a-fA-F0-9]{64}$/.test(rawState)) {
+    throw new HttpError(
+      400,
+      'INVALID_STATE',
+      'Некорректная сессия привязки Steam. Начните привязку заново.'
+    )
+  }
+  const state = rawState.toLowerCase()
+  const stateHash = await sha256Hex(state)
+  const link = await env.DB.prepare(
+    'SELECT user_id, callback_url, expires_at, used_at FROM steam_links WHERE state_hash = ?'
+  )
+    .bind(stateHash)
+    .first()
+  if (!link) {
+    throw new HttpError(400, 'INVALID_STATE', 'Сессия привязки Steam недействительна. Начните заново.')
+  }
+  if (link.used_at) {
+    throw new HttpError(
+      409,
+      'LINK_ALREADY_USED',
+      'Сессия привязки Steam уже использована. Начните привязку заново.'
+    )
+  }
+  const expiresAt = Date.parse(link.expires_at)
+  if (!Number.isFinite(expiresAt) || expiresAt <= nowMs) {
+    throw new HttpError(410, 'LINK_EXPIRED', 'Сессия привязки Steam истекла. Начните привязку заново.')
+  }
+  const callbackUrl = validateLoopbackCallback(link.callback_url)
+  const nowIso = new Date(nowMs).toISOString()
+  const mode = url.searchParams.get('openid.mode') || ''
+  if (mode === 'cancel') {
+    await markLinkUsed(env, stateHash, nowIso)
+    return callbackRedirect(callbackUrl, { error: 'cancelled', state })
+  }
+  if (mode !== 'id_res') {
+    await markLinkUsed(env, stateHash, nowIso)
+    return callbackRedirect(callbackUrl, { error: 'verification_failed', state })
+  }
+  const verified = await verifySteamOpenId(url, state, deps)
+  if (!verified.ok) {
+    await markLinkUsed(env, stateHash, nowIso)
+    return callbackRedirect(callbackUrl, { error: verified.reason, state })
+  }
+  const code = randomHex(32)
+  const codeHash = await sha256Hex(code)
+  const codeExpiresAt = new Date(nowMs + STEAM_CODE_TTL_MS).toISOString()
+  const update = await env.DB.prepare(
+    'UPDATE steam_links SET used_at = ?, steam_id = ?, code_hash = ?, code_expires_at = ? ' +
+      'WHERE state_hash = ? AND used_at IS NULL'
+  )
+    .bind(nowIso, verified.steamId, codeHash, codeExpiresAt, stateHash)
+    .run()
+  const changed = Number(update && update.meta ? update.meta.changes : 0)
+  if (changed !== 1) return callbackRedirect(callbackUrl, { error: 'already_used', state })
+  return callbackRedirect(callbackUrl, { code, state })
+}
+
+async function handleSteamExchange(request, env, nowMs) {
+  const auth = await authenticate(request, env, nowMs)
+  await enforceRateLimit(env, 'steamExchange', auth.tokenHash, nowMs)
+  const body = await readJsonBody(request)
+  const rawCode = typeof body.code === 'string' ? body.code.trim().toLowerCase() : ''
+  if (!/^[a-f0-9]{64}$/.test(rawCode)) {
+    throw new HttpError(400, 'INVALID_REQUEST', 'Некорректный код привязки Steam.')
+  }
+  const codeHash = await sha256Hex(rawCode)
+  const link = await env.DB.prepare(
+    'SELECT user_id, steam_id, code_expires_at, exchanged_at, used_at FROM steam_links WHERE code_hash = ?'
+  )
+    .bind(codeHash)
+    .first()
+  if (!link || !link.used_at) {
+    throw new HttpError(400, 'INVALID_CODE', 'Код привязки Steam недействителен. Начните привязку заново.')
+  }
+  if (link.user_id !== auth.userId) {
+    throw new HttpError(403, 'INVALID_LINK', 'Эта привязка Steam относится к другому устройству.')
+  }
+  if (link.exchanged_at) {
+    throw new HttpError(
+      409,
+      'CODE_ALREADY_USED',
+      'Код привязки Steam уже использован. Начните привязку заново.'
+    )
+  }
+  const codeExpiresAt = Date.parse(link.code_expires_at || '')
+  if (!Number.isFinite(codeExpiresAt) || codeExpiresAt <= nowMs) {
+    throw new HttpError(410, 'CODE_EXPIRED', 'Срок действия кода привязки Steam истёк. Начните привязку заново.')
+  }
+  const steamId = String(link.steam_id || '')
+  if (!STEAM_ID_PATTERN.test(steamId)) {
+    throw new HttpError(400, 'INVALID_CODE', 'Код привязки Steam недействителен. Начните привязку заново.')
+  }
+  const current = await env.DB.prepare('SELECT id, steam_id FROM users WHERE id = ?')
+    .bind(auth.userId)
+    .first()
+  if (!current) {
+    throw new HttpError(401, 'UNAUTHORIZED', 'Сессия наград недействительна. Обновите календарь.')
+  }
+  if (current.steam_id && current.steam_id !== steamId) {
+    throw new HttpError(409, 'ALREADY_LINKED', 'Этот профиль уже привязан к другому Steam-аккаунту.')
+  }
+  const nowIso = new Date(nowMs).toISOString()
+  const claimUpdate = await env.DB.prepare(
+    'UPDATE steam_links SET exchanged_at = ? ' +
+      'WHERE code_hash = ? AND exchanged_at IS NULL AND used_at IS NOT NULL AND code_expires_at > ?'
+  )
+    .bind(nowIso, codeHash, nowIso)
+    .run()
+  if (Number(claimUpdate && claimUpdate.meta ? claimUpdate.meta.changes : 0) !== 1) {
+    throw new HttpError(
+      409,
+      'CODE_ALREADY_USED',
+      'Код привязки Steam уже использован. Начните привязку заново.'
+    )
+  }
+  let targetId = current.id
+  let merged = false
+  if (current.steam_id !== steamId) {
+    const existing = await env.DB.prepare('SELECT id FROM users WHERE steam_id = ?')
+      .bind(steamId)
+      .first()
+    if (existing && existing.id !== current.id) {
+      targetId = existing.id
+      merged = true
+      await mergeUserInto(env, current.id, targetId, nowIso)
+    } else if (existing && existing.id === current.id) {
+      targetId = current.id
+    } else {
+      try {
+        await env.DB.prepare('UPDATE users SET steam_id = ?, updated_at = ? WHERE id = ?')
+          .bind(steamId, nowIso, current.id)
+          .run()
+      } catch {
+        const raced = await env.DB.prepare('SELECT id FROM users WHERE steam_id = ?')
+          .bind(steamId)
+          .first()
+        if (!raced) throw new Error('steam link update failed')
+        if (raced.id !== current.id) {
+          targetId = raced.id
+          merged = true
+          await mergeUserInto(env, current.id, targetId, nowIso)
+        }
+      }
+    }
+  }
+  await env.DB.prepare('UPDATE steam_links SET linked_user_id = ? WHERE code_hash = ?')
+    .bind(targetId, codeHash)
+    .run()
+  if (!merged) {
+    await env.DB.prepare(
+      'UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL'
+    )
+      .bind(nowIso, targetId)
+      .run()
+  }
+  await env.DB.prepare('UPDATE users SET updated_at = ? WHERE id = ?')
+    .bind(nowIso, targetId)
+    .run()
+  const token = randomHex(32)
+  const tokenHash = await sha256Hex(token)
+  const expiresAt = new Date(nowMs + TOKEN_TTL_MS).toISOString()
+  await env.DB.prepare(
+    'INSERT INTO tokens (token_hash, user_id, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)'
+  )
+    .bind(tokenHash, targetId, nowIso, expiresAt)
+    .run()
+  const calendar = await buildCalendar(env, targetId, nowMs)
+  return jsonResponse({
+    user_id: targetId,
+    steam_id: steamId,
+    merged,
+    token,
+    expires_at: expiresAt,
+    calendar
+  })
+}
+
+async function route(request, env, nowMs, deps = {}) {
   if (!env || !env.DB) throw new Error('DB binding missing')
   const url = new URL(request.url)
   const pathname = url.pathname.replace(/\/+$/, '') || '/'
@@ -404,7 +804,10 @@ async function route(request, env, nowMs) {
     '/v1/register': { POST: handleRegister },
     '/v1/calendar': { GET: handleCalendar },
     '/v1/claim': { POST: handleClaim },
-    '/v1/me': { GET: handleMe }
+    '/v1/me': { GET: handleMe },
+    '/v1/steam/start': { POST: handleSteamStart },
+    '/v1/steam/callback': { GET: handleSteamCallback },
+    '/v1/steam/exchange': { POST: handleSteamExchange }
   }
   const handlers = routes[pathname]
   if (!handlers) {
@@ -425,12 +828,12 @@ async function route(request, env, nowMs) {
       throw new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Ожидается Content-Type: application/json.')
     }
   }
-  return handler(request, env, nowMs)
+  return handler(request, env, nowMs, deps)
 }
 
-export async function handleRequest(request, env, nowMs = Date.now()) {
+export async function handleRequest(request, env, nowMs = Date.now(), deps = {}) {
   try {
-    return await route(request, env, nowMs)
+    return await route(request, env, nowMs, deps)
   } catch (error) {
     if (error instanceof HttpError) return errorResponse(error)
     console.error('[rewards] internal error')

@@ -100,7 +100,8 @@ const api: ExboSwitchApi = {
   rewardsGetState: () => invoke<RewardsState>('rewards:getState'),
   rewardsSync: () => invoke<RewardsState>('rewards:sync'),
   rewardsClaim: (day: number) => invoke<RewardsState>('rewards:claim', day),
-  rewardsApply: (rewardId: string) => invoke<RewardsState>('rewards:apply', rewardId)
+  rewardsApply: (rewardId: string) => invoke<RewardsState>('rewards:apply', rewardId),
+  rewardsLinkSteam: () => invoke<RewardsState>('rewards:linkSteam')
 }
 
 contextBridge.exposeInMainWorld('exboswitch', api)

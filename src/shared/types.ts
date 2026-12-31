@@ -93,6 +93,11 @@ export interface CalendarMilestoneView {
   achieved_at: string | null
 }
 
+export interface RewardsSteamView {
+  linked: boolean
+  steam_id: string | null
+}
+
 /** Validated payload of GET /v1/calendar returned by the rewards Worker. */
 export interface RewardsCalendar {
   event_year: number
@@ -104,6 +109,7 @@ export interface RewardsCalendar {
   }
   days: CalendarDayView[]
   milestones: CalendarMilestoneView[]
+  steam: RewardsSteamView
   unlocked: string[]
 }
 
@@ -115,6 +121,7 @@ export interface RewardsState {
   syncing: boolean
   claimingDay: number | null
   applyingId: string
+  linkingSteam: boolean
   error: string
   availableDay: number | null
 }
@@ -521,4 +528,5 @@ export interface ExboSwitchApi {
   rewardsSync(): Promise<RewardsState>
   rewardsClaim(day: number): Promise<RewardsState>
   rewardsApply(rewardId: string): Promise<RewardsState>
+  rewardsLinkSteam(): Promise<RewardsState>
 }

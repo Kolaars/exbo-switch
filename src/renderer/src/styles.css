@@ -5517,6 +5517,35 @@ img {
   color: var(--green);
 }
 
+.cal-steam {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--text-soft);
+  font-size: 12.5px;
+}
+
+.cal-steam-info {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cal-steam-info span {
+  overflow-wrap: anywhere;
+}
+
+.cal-steam .btn {
+  flex-shrink: 0;
+}
+
 .cal-note {
   padding: var(--space-2) var(--space-3);
   margin-bottom: var(--space-3);

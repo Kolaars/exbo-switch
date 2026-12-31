@@ -117,7 +117,9 @@ import {
   validateCompressedBackground
 } from './backgrounds'
 import { RewardsStore } from './rewards-store'
-import { RewardsClient, RewardsError } from './rewards'
+import { RewardsClient, RewardsError, isSafeSteamAuthUrl } from './rewards'
+import { startSteamLinkLoopback } from './steam-link'
+import type { SteamLinkLoopback } from './steam-link'
 import {
   ConfigStore,
   MAX_CUSTOM_BACKGROUNDS,
@@ -176,6 +178,8 @@ export interface ControllerOptions {
   updateTarget?: InstallTarget
   /** Packaged production build: disallow insecure dev overrides. */
   packaged?: boolean
+  /** Opens the system browser for Steam OpenID authorization. */
+  openExternal?: (url: string) => Promise<void>
 }
 
 const defaultDialogs: ControllerDialogs = {
@@ -267,6 +271,7 @@ export class AppController {
   private readonly dialogs: ControllerDialogs
   private readonly updateTarget: InstallTarget
   private readonly packaged: boolean
+  private readonly openExternal: (url: string) => Promise<void>
   private onChange: ((snapshot: AppSnapshot) => void) | null = null
   private updater: AutoUpdater | null = null
 
@@ -301,6 +306,9 @@ export class AppController {
   private rewardsSyncPromise: Promise<void> | null = null
   private rewardsClaimingDay: number | null = null
   private rewardsApplyingId = ''
+  private rewardsLinkingSteam = false
+  private rewardsLinkPromise: Promise<RewardsState> | null = null
+  private steamLinkCleanup: (() => void) | null = null
   private backgroundStore!: BackgroundStore
   private storeError = ''
   private install: GameInstall | null = null
@@ -352,6 +360,11 @@ export class AppController {
     this.dialogs = dialogs
     this.updateTarget = options.updateTarget ?? { supported: false, targetExe: '' }
     this.packaged = Boolean(options.packaged)
+    this.openExternal =
+      options.openExternal ??
+      (async () => {
+        throw new Error('Не удалось открыть браузер для входа в Steam.')
+      })
   }
 
   setOnChange(callback: ((snapshot: AppSnapshot) => void) | null): void {
@@ -451,6 +464,8 @@ export class AppController {
     }
     this.emissionWaiter?.stop()
     this.stormWaiter?.stop()
+    this.steamLinkCleanup?.()
+    this.steamLinkCleanup = null
     this.updater?.dispose()
     this.updater = null
     if (this.tickTimer) clearInterval(this.tickTimer)
@@ -840,6 +855,7 @@ export class AppController {
       syncing: this.rewardsSyncing,
       claimingDay: this.rewardsClaimingDay,
       applyingId: this.rewardsApplyingId,
+      linkingSteam: this.rewardsLinkingSteam,
       error: this.rewardsError,
       availableDay
     }
@@ -956,6 +972,60 @@ export class AppController {
     } finally {
       this.rewardsApplyingId = ''
       this.pushSnapshot()
+    }
+  }
+
+  async rewardsLinkSteam(): Promise<RewardsState> {
+    if (!this.rewardsClient) throw new Error('Приложение ещё не готово')
+    if (this.rewardsLinkPromise) return this.rewardsLinkPromise
+    this.rewardsLinkingSteam = true
+    this.rewardsError = ''
+    this.pushSnapshot()
+    const run = (async (): Promise<RewardsState> => {
+      let loopback: SteamLinkLoopback | null = null
+      let linkError: RewardsError | null = null
+      try {
+        loopback = await startSteamLinkLoopback()
+        this.steamLinkCleanup = () => loopback?.close()
+        const link = await this.rewardsClient.startSteamLink(loopback.callbackUrl)
+        if (!isSafeSteamAuthUrl(link.authUrl)) {
+          throw new RewardsError('Сервер наград вернул некорректную ссылку Steam.', {
+            code: 'INVALID_RESPONSE'
+          })
+        }
+        await this.openExternal(link.authUrl)
+        const code = await loopback.waitForCode()
+        const result = await this.rewardsClient.exchangeSteamLink(code)
+        this.rewardsOffline = false
+        this.rewardsError = ''
+        this.log(
+          result.merged
+            ? 'Steam привязан: прогресс устройства перенесён на Steam-аккаунт.'
+            : 'Steam привязан к календарю «Январская вахта».',
+          'ok'
+        )
+      } catch (exc) {
+        const err = this.toRewardsError(exc)
+        this.log(`Не удалось привязать Steam: ${err.message}`, 'warn')
+        linkError = new RewardsError(err.message, {
+          code: err.code,
+          status: err.status,
+          offline: err.offline
+        })
+      } finally {
+        if (loopback) loopback.close()
+        this.steamLinkCleanup = null
+        this.rewardsLinkingSteam = false
+        this.pushSnapshot()
+      }
+      if (linkError) throw linkError
+      return this.rewardsState()
+    })()
+    this.rewardsLinkPromise = run
+    try {
+      return await run
+    } finally {
+      if (this.rewardsLinkPromise === run) this.rewardsLinkPromise = null
     }
   }
 
